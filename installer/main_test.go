@@ -353,23 +353,43 @@ func TestSummaryNeverDeletesAClusterTheInstallDidNotCreate(t *testing.T) {
 // the region may pull from it (#166) — and explains why it is kept.
 func TestSummaryKeepsAnExistingArtifactRepository(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		newCluster bool
-		repository string
-		koRepo     string
-		imageRepo  string
-		wantNote   string
+		name        string
+		newCluster  bool
+		repository  string
+		koRepo      string
+		imageRepo   string
+		sawExisting bool
+		otherRepo   string
+		wantNote    string
+		wantOther   string
 	}{
 		{
-			name:       "new cluster default repo",
-			newCluster: true,
-			wantNote:   "Artifact Registry repository ate-images existed before this install, so it is kept; add --delete-repository to cleanup-gcp if nothing else uses it.",
+			name:        "new cluster default repo observed existing",
+			newCluster:  true,
+			sawExisting: true,
+			wantNote:    "Artifact Registry repository ate-images was already present (not created by this run), so it is kept; add --delete-repository to cleanup-gcp if nothing else uses it.",
 		},
 		{
-			name:       "existing cluster custom repo",
-			newCluster: false,
-			repository: "shared-images",
-			wantNote:   "Artifact Registry repository shared-images existed before this install, so it is kept; add --repository 'shared-images' --delete-repository to cleanup-gcp if nothing else uses it.",
+			name:        "existing cluster custom repo observed existing",
+			newCluster:  false,
+			repository:  "shared-images",
+			sawExisting: true,
+			wantNote:    "Artifact Registry repository shared-images was already present (not created by this run), so it is kept; add --repository 'shared-images' --delete-repository to cleanup-gcp if nothing else uses it.",
+		},
+		{
+			name:        "unknown origin when neither marker was seen",
+			newCluster:  true,
+			sawExisting: false,
+			wantNote:    "Artifact Registry repository ate-images is kept (could not confirm whether this run created it); add --delete-repository to cleanup-gcp if nothing else uses it.",
+		},
+		{
+			name:        "lists other repository created earlier before switching targets",
+			newCluster:  true,
+			repository:  "shared-images",
+			sawExisting: true,
+			otherRepo:   "first-images",
+			wantNote:    "Artifact Registry repository shared-images was already present (not created by this run), so it is kept; add --repository 'shared-images' --delete-repository to cleanup-gcp if nothing else uses it.",
+			wantOther:   "us-west1-docker.pkg.dev/acme/first-images",
 		},
 		{
 			name:       "prebuilt install prints no kept-repository note",
@@ -386,11 +406,18 @@ func TestSummaryKeepsAnExistingArtifactRepository(t *testing.T) {
 			st := state.NewSetup()
 			st.ProjectID = "acme"
 			st.BucketName = "ate-snapshots-acme-us-west1-c"
+			if tc.otherRepo != "" {
+				st.ArtifactRegistryRepository = tc.otherRepo
+				st.MarkArtifactRepositoryCreated()
+			}
 			st.ArtifactRegistryRepository = tc.repository
 			st.KoDockerRepo = tc.koRepo
 			st.ImageRepo = tc.imageRepo
 			if tc.imageRepo != "" {
 				st.ImageTag = "v1.0.0"
+			}
+			if tc.sawExisting {
+				st.MarkArtifactRepositoryExisting()
 			}
 			if tc.newCluster {
 				st.NewCluster(st.ClusterName)
@@ -414,8 +441,11 @@ func TestSummaryKeepsAnExistingArtifactRepository(t *testing.T) {
 				if !strings.Contains(out, tc.wantNote) {
 					t.Errorf("summary missing kept-repository note %q:\n%s", tc.wantNote, out)
 				}
-			} else if strings.Contains(out, "existed before this install") {
+			} else if strings.Contains(out, "not created by this run") || strings.Contains(out, "could not confirm whether this run created it") {
 				t.Errorf("summary should not print kept-repository note:\n%s", out)
+			}
+			if tc.wantOther != "" && !strings.Contains(out, tc.wantOther) {
+				t.Errorf("summary missing earlier created repository %q:\n%s", tc.wantOther, out)
 			}
 		})
 	}

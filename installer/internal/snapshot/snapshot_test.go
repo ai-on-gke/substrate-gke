@@ -2104,13 +2104,22 @@ func TestCleanupCommandRepositoryOptions(t *testing.T) {
 
 // Guard the cross-module log contract between tools/setup-gcp and installer (#166).
 func TestArtifactRepositoryLogMarkersMatchSetupGCP(t *testing.T) {
-	src, err := os.ReadFile(filepath.Join("..", "..", "..", "tools", "setup-gcp", "cmd", "repository.go"))
-	if err != nil {
-		t.Fatalf("read tools/setup-gcp/cmd/repository.go: %v", err)
+	path := filepath.Join("..", "..", "..", "tools", "setup-gcp", "cmd", "repository.go")
+	src, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		t.Skip("sibling tools/setup-gcp checkout not present")
 	}
-	for _, marker := range []string{ArtifactRepositoryCreatedLine, ArtifactRepositoryExistingLine} {
-		if !strings.Contains(string(src), `"`+marker+`"`) {
-			t.Errorf("tools/setup-gcp/cmd/repository.go does not log %q", marker)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	for _, marker := range []string{
+		ArtifactRepositoryCreateAcceptedLine,
+		ArtifactRepositoryCreatedLine,
+		ArtifactRepositoryExistingLine,
+	} {
+		want := `slog.Info("` + marker + `"`
+		if !strings.Contains(string(src), want) {
+			t.Errorf("%s does not contain %s", path, want)
 		}
 	}
 }

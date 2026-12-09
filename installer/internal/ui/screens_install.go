@@ -117,7 +117,8 @@ func (s *provisionScreen) Update(msg tea.Msg) tea.Cmd {
 	}
 	if m, ok := msg.(execEvMsg); ok && m.owner == s.comp && !m.ev.Done {
 		switch {
-		case strings.Contains(m.ev.Line, snapshot.ArtifactRepositoryCreatedLine):
+		case strings.Contains(m.ev.Line, snapshot.ArtifactRepositoryCreateAcceptedLine),
+			strings.Contains(m.ev.Line, snapshot.ArtifactRepositoryCreatedLine):
 			s.deps.Setup.MarkArtifactRepositoryCreated()
 			s.setArtifactRepositoryLabel(steps.ArtifactRepositoryCreateLabel)
 		case strings.Contains(m.ev.Line, snapshot.ArtifactRepositoryExistingLine):
@@ -125,6 +126,7 @@ func (s *provisionScreen) Update(msg tea.Msg) tea.Cmd {
 			// target repository and a later step failed, keep it recorded as
 			// created rather than misclassifying it as pre-existing.
 			if !s.deps.Setup.CreatedCurrentArtifactRepository() {
+				s.deps.Setup.MarkArtifactRepositoryExisting()
 				s.setArtifactRepositoryLabel(steps.ArtifactRepositoryExistingLabel)
 			}
 		}

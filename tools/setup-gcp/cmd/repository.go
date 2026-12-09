@@ -76,12 +76,16 @@ func ensureArtifactRepository(ctx context.Context, svc *artifactregistry.Service
 		}
 		created = false
 	} else {
+		// Log as soon as Create is accepted (before polling) so a poll error,
+		// cancel, or back-out during the LRO still lets a retry remember this
+		// run created the repository (#166). installer/internal/snapshot
+		// parses this exact log message; update
+		// snapshot.ArtifactRepositoryCreateAcceptedLine in lockstep.
+		slog.Info("Accepted Artifact Registry repository creation", "repository", name)
 		if err := waitForRepositoryOperation(ctx, svc, op); err != nil {
 			return err
 		}
-		// Log creation as soon as the create operation completes, before the
-		// follow-up Get and checks, so a transient error there still leaves a
-		// retry knowing this run created the repository (#166).
+		// Log completion before the follow-up Get and checks as well.
 		// installer/internal/snapshot parses this exact log message; update
 		// snapshot.ArtifactRepositoryCreatedLine in lockstep.
 		slog.Info("Created Artifact Registry repository", "repository", name)

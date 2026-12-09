@@ -940,13 +940,14 @@ func (b *Builder) fetchSimLines() []string {
 	return []string{CachedLine + shorten(b.commit)}
 }
 
-// ArtifactRepositoryCreatedLine and ArtifactRepositoryExistingLine are the
-// messages setup-gcp logs after ensuring the Artifact Registry repository:
-// bootstrap reads them to record whether this run created the repository or
-// reused one that already existed (#166).
+// ArtifactRepositoryCreateAcceptedLine, ArtifactRepositoryCreatedLine and
+// ArtifactRepositoryExistingLine are the messages setup-gcp logs when ensuring
+// the Artifact Registry repository: bootstrap reads them to record whether
+// this run created the repository or reused one that was already present (#166).
 const (
-	ArtifactRepositoryCreatedLine  = "Created Artifact Registry repository"
-	ArtifactRepositoryExistingLine = "Artifact Registry repository already exists"
+	ArtifactRepositoryCreateAcceptedLine = "Accepted Artifact Registry repository creation"
+	ArtifactRepositoryCreatedLine        = "Created Artifact Registry repository"
+	ArtifactRepositoryExistingLine       = "Artifact Registry repository already exists"
 )
 
 // Bootstrap provisions GCP resources through this repository's setup-gcp,
@@ -970,6 +971,8 @@ func (b *Builder) Bootstrap(st *state.Setup) execx.Spec {
 	for i, phase := range phases {
 		lines = append(lines, fmt.Sprintf("Step %d/%d: %s", i+1, len(phases), phase))
 		if phase == "Creating Artifact Registry repository..." {
+			// Dry runs have no GCP state to inspect, so they simulate creating
+			// a new repository.
 			lines = append(lines, ArtifactRepositoryCreatedLine)
 		}
 	}

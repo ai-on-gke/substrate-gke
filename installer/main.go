@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/term"
@@ -368,7 +369,14 @@ func printSummary(app *ui.App, deps *ui.Deps, cleaned bool) {
 		if st.RepositoryName() != "ate-images" {
 			flag = "--repository " + snapshot.ShellQuote(st.RepositoryName()) + " --delete-repository"
 		}
-		note("Artifact Registry repository " + st.RepositoryName() + " existed before this install, so it is kept; add " + flag + " to cleanup-gcp if nothing else uses it.")
+		if st.SawExistingArtifactRepository() {
+			note("Artifact Registry repository " + st.RepositoryName() + " was already present (not created by this run), so it is kept; add " + flag + " to cleanup-gcp if nothing else uses it.")
+		} else {
+			note("Artifact Registry repository " + st.RepositoryName() + " is kept (could not confirm whether this run created it); add " + flag + " to cleanup-gcp if nothing else uses it.")
+		}
+	}
+	if other := st.OtherCreatedArtifactRepositories(); len(other) > 0 {
+		note("Earlier in this run, bootstrap also created Artifact Registry repository(s) not covered by the cleanup above: " + strings.Join(other, ", ") + ".")
 	}
 
 	// The wizard's "Next steps" panel vanishes with the alt screen, so a demo

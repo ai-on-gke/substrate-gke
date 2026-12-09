@@ -4637,16 +4637,16 @@ func TestProvisionTracksArtifactRepositoryCreation(t *testing.T) {
 			DryRun:  true,
 		}
 		scr := newProvisionScreen(deps)
-		// Attempt 1 creates the repo, then fails on a later step.
+		// Attempt 1 accepts Create, then polling fails before Created is logged.
 		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "Step 2/10: Creating Artifact Registry repository..."}})
-		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "INFO " + snapshot.ArtifactRepositoryCreatedLine}})
-		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Done: true, Err: errors.New("bucket failed")}})
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "INFO " + snapshot.ArtifactRepositoryCreateAcceptedLine}})
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Done: true, Err: errors.New("poll failed")}})
 		// Retry sees "already exists" on attempt 2, but remembers attempt 1 created it.
 		scr.Update(key("r"))
 		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "Step 2/10: Creating Artifact Registry repository..."}})
 		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "INFO " + snapshot.ArtifactRepositoryExistingLine}})
 		if !st.CreatedCurrentArtifactRepository() {
-			t.Fatal("retry lost CreatedCurrentArtifactRepository() after attempt 1 created it")
+			t.Fatal("retry lost CreatedCurrentArtifactRepository() after attempt 1 accepted creation")
 		}
 		if view := scr.View(120); !strings.Contains(view, steps.ArtifactRepositoryCreateLabel) {
 			t.Errorf("retry changed checklist label away from create:\n%s", view)
@@ -4660,6 +4660,9 @@ func TestProvisionTracksArtifactRepositoryCreation(t *testing.T) {
 		scr2.Update(execEvMsg{owner: scr2.comp, ev: execx.Event{Line: "INFO " + snapshot.ArtifactRepositoryExistingLine}})
 		if st.CreatedCurrentArtifactRepository() {
 			t.Fatal("different pre-existing repository inherited created status")
+		}
+		if !st.SawExistingArtifactRepository() {
+			t.Fatal("expected SawExistingArtifactRepository() for different pre-existing repository")
 		}
 		if view := scr2.View(120); !strings.Contains(view, steps.ArtifactRepositoryExistingLabel) {
 			t.Errorf("view for different pre-existing repo missing %q:\n%s", steps.ArtifactRepositoryExistingLabel, view)

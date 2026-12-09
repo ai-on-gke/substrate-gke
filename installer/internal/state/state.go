@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -337,12 +338,14 @@ type Setup struct {
 	BucketName                 string
 	KoDockerRepo               string
 	ArtifactRegistryRepository string
-	// createdArtifactRepositories records the BuildRepository() targets this
-	// run's bootstrap created rather than finding already there (#166). Keying
-	// by target preserves creation status across retries of a failed bootstrap
-	// while ensuring switching to a different project, region, or repository
-	// name that already existed never inherits --delete-repository.
-	createdArtifactRepositories map[string]bool
+	// createdArtifactRepositories and existingArtifactRepositories record
+	// BuildRepository() targets observed during this run's bootstrap (#166).
+	// Keying by target preserves creation status across retries while ensuring
+	// switching to a different project, region, or repository name never
+	// inherits --delete-repository, and tracking existing targets separately
+	// distinguishes "observed already present" from "neither marker seen".
+	createdArtifactRepositories  map[string]bool
+	existingArtifactRepositories map[string]bool
 
 	// FilestoreCSIDeployed records that the optional Filestore step
 	// installed the driver; FilestoreCSIFailed that it was run, failed, and
@@ -460,6 +463,46 @@ func (s *Setup) MarkArtifactRepositoryCreated() {
 // Artifact Registry repository targeted by the current setup choices.
 func (s *Setup) CreatedCurrentArtifactRepository() bool {
 	return s.CreatesArtifactRepository() && s.createdArtifactRepositories[s.BuildRepository()]
+}
+
+// MarkArtifactRepositoryExisting records that bootstrap found the current
+// target Artifact Registry repository already present.
+func (s *Setup) MarkArtifactRepositoryExisting() {
+	if !s.CreatesArtifactRepository() {
+		return
+	}
+	if s.existingArtifactRepositories == nil {
+		s.existingArtifactRepositories = make(map[string]bool)
+	}
+	s.existingArtifactRepositories[s.BuildRepository()] = true
+}
+
+// SawExistingArtifactRepository reports whether bootstrap explicitly observed
+// the current target Artifact Registry repository as already present (as
+// opposed to emitting neither created nor existing markers).
+func (s *Setup) SawExistingArtifactRepository() bool {
+	return s.CreatesArtifactRepository() && s.existingArtifactRepositories[s.BuildRepository()]
+}
+
+// OtherCreatedArtifactRepositories returns any Artifact Registry repositories
+// created earlier in this run for a different project, region, or repository
+// name than the final target, sorted alphabetically.
+func (s *Setup) OtherCreatedArtifactRepositories() []string {
+	if len(s.createdArtifactRepositories) == 0 {
+		return nil
+	}
+	current := ""
+	if s.CreatesArtifactRepository() {
+		current = s.BuildRepository()
+	}
+	var other []string
+	for repo := range s.createdArtifactRepositories {
+		if repo != current {
+			other = append(other, repo)
+		}
+	}
+	slices.Sort(other)
+	return other
 }
 
 // BuildRepository resolves the image destination for this install.
