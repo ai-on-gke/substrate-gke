@@ -32,8 +32,17 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 	"k8s.io/apimachinery/pkg/util/wait"
 )
+
+// noNodeUpgradesExclusionName is the cluster maintenance exclusion added to
+// release-channel clusters by default so GKE does not automatically upgrade
+// worker nodes and crash awake actors (#174).
+const noNodeUpgradesExclusionName = "substrate-no-node-upgrades"
+
+// nowUTC returns the current UTC time; overridden in tests for determinism.
+var nowUTC = func() time.Time { return time.Now().UTC() }
 
 var requiredBetaAPIs = []string{
 	"certificates.k8s.io/v1beta1/podcertificaterequests",
@@ -123,11 +132,44 @@ func buildCreateClusterRequest(parent string, cfg *Config) *containerpb.CreateCl
 			ProvisionedThroughput: cfg.BootDiskProvisionedThroughputMBps,
 		}
 	}
-	pools := []*containerpb.NodePool{{
+	workerPool := &containerpb.NodePool{
 		Name:             "substrate-node-pool",
 		InitialNodeCount: 2,
 		Config:           nodeConfig,
-	}}
+	}
+	// Block automatic node upgrades by default so GKE does not drain worker
+	// nodes on its maintenance schedule and crash awake actors (#174).
+	// Release-channel clusters cannot set management.autoUpgrade=false, so
+	// they get a NO_MINOR_OR_NODE_UPGRADES / UNTIL_END_OF_SUPPORT maintenance
+	// exclusion (which still allows control-plane patches). No-channel
+	// clusters reject UNTIL_END_OF_SUPPORT, so they set autoUpgrade=false on
+	// the worker pool directly.
+	var maintenancePolicy *containerpb.MaintenancePolicy
+	if !cfg.AllowNodeAutoUpgrade {
+		if cfg.ReleaseChannel == "none" {
+			workerPool.Management = &containerpb.NodeManagement{
+				AutoUpgrade: false,
+				AutoRepair:  true,
+			}
+		} else {
+			maintenancePolicy = &containerpb.MaintenancePolicy{
+				Window: &containerpb.MaintenanceWindow{
+					MaintenanceExclusions: map[string]*containerpb.TimeWindow{
+						noNodeUpgradesExclusionName: {
+							StartTime: timestamppb.New(nowUTC().Truncate(time.Second)),
+							Options: &containerpb.TimeWindow_MaintenanceExclusionOptions{
+								MaintenanceExclusionOptions: &containerpb.MaintenanceExclusionOptions{
+									Scope:           containerpb.MaintenanceExclusionOptions_NO_MINOR_OR_NODE_UPGRADES,
+									EndTimeBehavior: containerpb.MaintenanceExclusionOptions_UNTIL_END_OF_SUPPORT,
+								},
+							},
+						},
+					},
+				},
+			}
+		}
+	}
+	pools := []*containerpb.NodePool{workerPool}
 	// A regional cluster gets its system pools afterwards, in one zone (see
 	// addRegionalSystemPools).
 	if !regional(cfg) {
@@ -166,6 +208,7 @@ func buildCreateClusterRequest(parent string, cfg *Config) *containerpb.CreateCl
 					Enabled: false,
 				},
 			},
+			MaintenancePolicy: maintenancePolicy,
 		},
 	}
 	// Only set when asked for. Leaving the field nil is not the same as
@@ -191,6 +234,43 @@ func nestedVirtualizationEnabled(cluster *containerpb.Cluster) bool {
 		}
 	}
 	return false
+}
+
+// nodeAutoUpgradesBlocked reports whether an existing cluster already blocks
+// automatic node pool upgrades, either via an active cluster maintenance
+// exclusion covering node upgrades or via management.autoUpgrade=false on
+// every non-system node pool.
+func nodeAutoUpgradesBlocked(cluster *containerpb.Cluster) bool {
+	now := nowUTC()
+	for _, w := range cluster.GetMaintenancePolicy().GetWindow().GetMaintenanceExclusions() {
+		opts := w.GetMaintenanceExclusionOptions()
+		scope := opts.GetScope()
+		if scope != containerpb.MaintenanceExclusionOptions_NO_MINOR_OR_NODE_UPGRADES &&
+			scope != containerpb.MaintenanceExclusionOptions_NO_UPGRADES {
+			continue
+		}
+		if opts.GetEndTimeBehavior() == containerpb.MaintenanceExclusionOptions_UNTIL_END_OF_SUPPORT {
+			return true
+		}
+		if end := w.GetEndTime(); end != nil && end.AsTime().After(now) {
+			return true
+		}
+	}
+	pools := cluster.GetNodePools()
+	if len(pools) == 0 {
+		return true
+	}
+	sawWorkerPool := false
+	for _, pool := range pools {
+		if pool.GetName() == systemInfraPoolName || pool.GetName() == postgresPoolName {
+			continue
+		}
+		sawWorkerPool = true
+		if pool.GetManagement() == nil || pool.GetManagement().GetAutoUpgrade() {
+			return false
+		}
+	}
+	return sawWorkerPool
 }
 
 // nodeSysctlsConfigured reports whether any node pool carries all
@@ -468,6 +548,22 @@ func createClusterIdempotent(ctx context.Context, cfg *Config) error {
 			slog.String("remedy", "add a node pool with --service-account="+nodeGSAEmail(cfg)+" --shielded-secure-boot --shielded-integrity-monitoring, move workloads to it, and delete the old pool"))
 	}
 
+	if !cfg.AllowNodeAutoUpgrade && !nodeAutoUpgradesBlocked(cluster) {
+		remedy := fmt.Sprintf(
+			"gcloud container clusters update %s --location=%s --project=%s --add-maintenance-exclusion-name=%s --add-maintenance-exclusion-start=%s --add-maintenance-exclusion-scope=no_minor_or_node_upgrades --add-maintenance-exclusion-until-end-of-support",
+			cfg.ClusterName, cfg.ClusterLocation, cfg.ProjectID, noNodeUpgradesExclusionName, nowUTC().Truncate(time.Second).Format(time.RFC3339),
+		)
+		if cluster.GetReleaseChannel() == nil || cluster.GetReleaseChannel().GetChannel() == containerpb.ReleaseChannel_UNSPECIFIED {
+			remedy = fmt.Sprintf(
+				"gcloud container node-pools update <NODE_POOL> --cluster=%s --location=%s --project=%s --no-enable-autoupgrade",
+				cfg.ClusterName, cfg.ClusterLocation, cfg.ProjectID,
+			)
+		}
+		slog.Warn("Existing cluster allows automatic node upgrades, which can drain worker nodes and crash awake actors; keeping existing maintenance settings",
+			slog.String("cluster", cfg.ClusterName),
+			slog.String("remedy", remedy))
+	}
+
 	warnMissingSystemPools(cfg, cluster)
 
 	if !nodeSysctlsConfigured(cluster) {
@@ -679,12 +775,17 @@ var clusterCmd = &cobra.Command{
 	},
 }
 
+func addNodeAutoUpgradeFlag(cmd *cobra.Command) {
+	cmd.Flags().BoolVar(&cfg.AllowNodeAutoUpgrade, "allow-node-auto-upgrade", getEnv("ALLOW_NODE_AUTO_UPGRADE", false), "Allow GKE automatic node upgrades on a new cluster (by default, node auto-upgrades are blocked to prevent draining worker nodes and crashing awake actors) [env: ALLOW_NODE_AUTO_UPGRADE]")
+}
+
 func init() {
 	createCmd.AddCommand(clusterCmd)
 	clusterCmd.Flags().StringVar(&cfg.ClusterName, "name", getEnv("CLUSTER_NAME", "substrate-poc"), "Name of the GKE cluster [env: CLUSTER_NAME]")
 	clusterCmd.Flags().StringVar(&cfg.ClusterLocation, "location", getEnv("CLUSTER_LOCATION", "us-west1-c"), "Zone or region for the cluster [env: CLUSTER_LOCATION]")
 	clusterCmd.Flags().StringVar(&cfg.ClusterVersion, "version", getEnv("CLUSTER_VERSION", ""), "Kubernetes version [env: CLUSTER_VERSION]")
 	clusterCmd.Flags().StringVar(&cfg.ReleaseChannel, "release-channel", getEnv("RELEASE_CHANNEL", ""), "Release channel for a new cluster: rapid, regular, stable, or none to unenroll; empty = GKE's default channel [env: RELEASE_CHANNEL]")
+	addNodeAutoUpgradeFlag(clusterCmd)
 	clusterCmd.Flags().StringVar(&cfg.Network, "network", getEnv("NETWORK", "default"), "VPC network name [env: NETWORK]")
 	clusterCmd.Flags().StringVar(&cfg.Subnetwork, "subnetwork", getEnv("SUBNETWORK", "default"), "VPC subnetwork name [env: SUBNETWORK]")
 	clusterCmd.Flags().StringVar(&cfg.MachineType, "machine-type", resolveMachineTypeDefault(), "Machine type for the node pool [env: NODE_MACHINE_TYPE]")

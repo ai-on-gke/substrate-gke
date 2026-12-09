@@ -159,8 +159,33 @@ create can only fail.
 > way out is to delete the actor and create a new one, which loses its state.
 >
 > Auto-upgrade is the trigger to plan for, because GKE enables it by default and
-> it fires on Google's maintenance schedule rather than yours. `create cluster`
-> does not disable it, so do it yourself on every pool that runs workers:
+> it fires on Google's maintenance schedule rather than yours. By default,
+> `create cluster` and `bootstrap` block automatic node upgrades on clusters
+> they create (pass `--allow-node-auto-upgrade` to opt out):
+>
+> - On release-channel clusters (`rapid`, `regular`, `stable`, or GKE's default
+>   channel), they add a `substrate-no-node-upgrades` maintenance exclusion with
+>   scope `NO_MINOR_OR_NODE_UPGRADES` and end-time behavior
+>   `UNTIL_END_OF_SUPPORT` (control-plane patch updates still run, while node
+>   upgrades and minor upgrades stay paused until the minor version's end of
+>   support).
+> - On `--release-channel=none` clusters, they set `management.autoUpgrade=false`
+>   on `substrate-node-pool`.
+>
+> For a **pre-existing** cluster, configure this yourself — `setup-gcp` leaves
+> existing maintenance policies and node pool management settings alone. On a
+> release-channel cluster (where GKE does not allow `--no-enable-autoupgrade`):
+>
+> ```bash
+> gcloud container clusters update "${CLUSTER_NAME}" \
+>   --location "${CLUSTER_LOCATION}" \
+>   --add-maintenance-exclusion-name=substrate-no-node-upgrades \
+>   --add-maintenance-exclusion-start="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+>   --add-maintenance-exclusion-scope=no_minor_or_node_upgrades \
+>   --add-maintenance-exclusion-until-end-of-support
+> ```
+>
+> On a cluster not enrolled in a release channel (`--release-channel=none`):
 >
 > ```bash
 > gcloud container node-pools update "${NODE_POOL}" \
@@ -168,12 +193,13 @@ create can only fail.
 >   --no-enable-autoupgrade
 > ```
 >
-> This is a management setting, so it takes effect without recreating nodes and
-> is safe to apply to a serving cluster. Node auto-repair, preemption and OOM
-> kills reach the same path and cannot be configured away, so treat the setting
-> as removing the scheduled risk rather than all of it. Change versions through
-> the [rolling upgrade runbook](https://github.com/agent-substrate/substrate/blob/main/docs/guides/upgrade.md), which has you suspend
-> every actor on a node at your own pace before the node moves.
+> Neither change recreates nodes, so both are safe to apply to a serving
+> cluster. Node auto-repair, preemption and OOM kills reach the same path and
+> cannot be configured away, so treat this as removing the scheduled risk rather
+> than all of it. Change versions through the
+> [rolling upgrade runbook](https://github.com/agent-substrate/substrate/blob/main/docs/guides/upgrade.md),
+> which has you suspend every actor on a node at your own pace before the node
+> moves.
 
 ```bash
 go -C tools/setup-gcp run . create cluster [flags]
@@ -186,6 +212,7 @@ go -C tools/setup-gcp run . create cluster [flags]
 | `--location` | Zone or region for the cluster (must be compatible with `--region`). | `CLUSTER_LOCATION` | `us-west1-c` |
 | `--version` | Kubernetes version for a new cluster; below 1.37 is rejected. | `CLUSTER_VERSION` | `1.37` |
 | `--release-channel` | Release channel for the new cluster: `rapid`, `regular`, `stable`, or `none` to unenroll. Empty leaves the cluster on GKE's default channel. | `RELEASE_CHANNEL` | None |
+| `--allow-node-auto-upgrade` | Allow GKE automatic node upgrades on the new cluster (by default, node auto-upgrades are blocked via a `NO_MINOR_OR_NODE_UPGRADES` / `UNTIL_END_OF_SUPPORT` maintenance exclusion on release-channel clusters, or `autoUpgrade=false` on `--release-channel=none`). | `ALLOW_NODE_AUTO_UPGRADE` | `false` |
 | `--network` | VPC network name. | `NETWORK` | `default` |
 | `--subnetwork` | VPC subnetwork name. | `SUBNETWORK` | `default` |
 | `--machine-type` | Machine type for the node pool. | `NODE_MACHINE_TYPE` | `c3-standard-4` |
@@ -546,6 +573,7 @@ go -C tools/setup-gcp run . bootstrap [flags]
 | `--cluster-location`| Zone or region for the cluster (must be compatible with `--region`). | `CLUSTER_LOCATION` | `us-west1-c` |
 | `--cluster-version` | Kubernetes version for a new cluster; below 1.37 is rejected. | `CLUSTER_VERSION` | `1.37` |
 | `--release-channel` | Release channel for the new cluster: `rapid`, `regular`, `stable`, or `none` to unenroll. Empty leaves the cluster on GKE's default channel. | `RELEASE_CHANNEL` | None |
+| `--allow-node-auto-upgrade` | Allow GKE automatic node upgrades on the new cluster (by default, node auto-upgrades are blocked via a `NO_MINOR_OR_NODE_UPGRADES` / `UNTIL_END_OF_SUPPORT` maintenance exclusion on release-channel clusters, or `autoUpgrade=false` on `--release-channel=none`). | `ALLOW_NODE_AUTO_UPGRADE` | `false` |
 | `--network` | VPC network name. | `NETWORK` | `default` |
 | `--subnetwork` | VPC subnetwork name. | `SUBNETWORK` | `default` |
 | `--machine-type` | Machine type for the node pool. | `NODE_MACHINE_TYPE` | `c3-standard-4` |
