@@ -460,7 +460,7 @@ This deletes the dashboards and the snapshot transfer, Filestore CSI and node se
 ./tools/cleanup-gcp --project <project> --cluster <cluster> --location <zone> --bucket <bucket> --keep-cluster
 ```
 
-Repositories are kept by default; the installer adds `--delete-repository` when it provisioned one, and `--repository` if the name is not `ate-images`. The region is derived from the cluster location. Replace `--delete-repository` with `--keep-repository` if the images are shared. With `make teardown`, use `DELETE_REPOSITORY=true` and, for a custom name, pass `ARTIFACT_REGISTRY_REPOSITORY=<name>` on the command line.
+Repositories are kept by default; the installer adds `--delete-repository` only when this install created the repository (not when it already existed), and `--repository` if the name is not `ate-images`. The region is derived from the cluster location. Replace `--delete-repository` with `--keep-repository` if the images are shared. With `make teardown`, use `DELETE_REPOSITORY=true` and, for a custom name, pass `ARTIFACT_REGISTRY_REPOSITORY=<name>` on the command line.
 
 To remove **only** the Substrate control plane and keep the cluster:
 

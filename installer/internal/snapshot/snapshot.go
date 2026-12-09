@@ -576,9 +576,11 @@ func (b *Builder) FetchLabel() string {
 // install, at the given scope (see CleanupScope): the exit summary offers
 // --keep-cluster alone for a cluster the install did not create, and the
 // cluster-scoped and complete forms for one it did (see CleanupLeads).
+// --delete-repository is added only when this run created the repository, not
+// when it already existed (#166).
 func (b *Builder) CleanupCommand(st *state.Setup, scope CleanupScope) string {
 	command := CleanupCommand(st.ProjectID, st.ClusterName, st.Zone, st.BucketName, scope)
-	if st.CreatesArtifactRepository() {
+	if st.CreatesArtifactRepository() && st.CreatedArtifactRepository {
 		if st.RepositoryName() != "ate-images" {
 			command += " --repository " + ShellQuote(st.RepositoryName())
 		}
@@ -938,6 +940,15 @@ func (b *Builder) fetchSimLines() []string {
 	return []string{CachedLine + shorten(b.commit)}
 }
 
+// ArtifactRepositoryCreatedLine and ArtifactRepositoryExistingLine are the
+// messages setup-gcp logs after ensuring the Artifact Registry repository:
+// bootstrap reads them to record whether this run created the repository or
+// reused one that already existed (#166).
+const (
+	ArtifactRepositoryCreatedLine  = "Created Artifact Registry repository"
+	ArtifactRepositoryExistingLine = "Artifact Registry repository already exists"
+)
+
 // Bootstrap provisions GCP resources through this repository's setup-gcp,
 // after fetching the selected Substrate checkout.
 func (b *Builder) Bootstrap(st *state.Setup) execx.Spec {
@@ -958,6 +969,9 @@ func (b *Builder) Bootstrap(st *state.Setup) execx.Spec {
 	lines := b.fetchSimLines()
 	for i, phase := range phases {
 		lines = append(lines, fmt.Sprintf("Step %d/%d: %s", i+1, len(phases), phase))
+		if phase == "Creating Artifact Registry repository..." {
+			lines = append(lines, ArtifactRepositoryCreatedLine)
+		}
 	}
 	run := "go -C " + ShellQuote(b.SetupGCP) + " run . bootstrap"
 	env := b.env(st)

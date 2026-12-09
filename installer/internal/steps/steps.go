@@ -46,6 +46,15 @@ func containsAny(subs ...string) func(string) bool {
 	}
 }
 
+// ArtifactRepositoryCreateLabel and ArtifactRepositoryExistingLabel are the
+// checklist labels for bootstrap's Artifact Registry repository step: the
+// wizard switches to the second when setup-gcp reports the repository already
+// existed (#166).
+const (
+	ArtifactRepositoryCreateLabel   = "Create the Artifact Registry repository"
+	ArtifactRepositoryExistingLabel = "Use the existing Artifact Registry repository"
+)
+
 // Bootstrap tracks the idempotent phases of `setup-gcp bootstrap`,
 // preceded by the substrate fetch this step pays for on a cold cache.
 // fetchLabel names that fetch; see snapshot.Builder.FetchLabel.
@@ -67,7 +76,7 @@ func Bootstrap(fetchLabel string, artifactRegistry, clusterIsNew, enableBetaAPIs
 		{"Enable required GCP APIs", contains("Enabling required APIs")},
 	}
 	if artifactRegistry {
-		items = append(items, ChecklistItem{"Create the Artifact Registry repository", contains("Creating Artifact Registry repository")})
+		items = append(items, ChecklistItem{ArtifactRepositoryCreateLabel, contains("Creating Artifact Registry repository")})
 	}
 	return append(items,
 		ChecklistItem{"Create the GKE node service account", contains("Creating the GKE node service account")},

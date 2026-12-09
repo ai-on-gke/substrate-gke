@@ -229,6 +229,7 @@ func TestSummaryOffersAFullGCPCleanup(t *testing.T) {
 	st.ProjectID = "acme"
 	st.BucketName = "ate-snapshots-acme-us-west1-c"
 	st.NewCluster(st.ClusterName)
+	st.CreatedArtifactRepository = true
 
 	out := captureStdout(t, func() {
 		printSummary(&ui.App{Completed: true}, &ui.Deps{Setup: st, Builder: snapshot.NewBuilder(t.TempDir(), true)}, true)
@@ -300,6 +301,7 @@ func TestSummaryNeverDeletesAClusterTheInstallDidNotCreate(t *testing.T) {
 	st.ProjectID = "acme"
 	st.BucketName = "ate-snapshots-acme-my-cluster-us-west1-b"
 	st.SelectCluster(gcp.Cluster{Name: "my-cluster", Location: "us-west1-b"})
+	st.CreatedArtifactRepository = true
 
 	out := captureStdout(t, func() {
 		printSummary(&ui.App{Completed: true}, &ui.Deps{Setup: st, Builder: snapshot.NewBuilder(t.TempDir(), true)}, true)
@@ -343,6 +345,58 @@ func TestSummaryNeverDeletesAClusterTheInstallDidNotCreate(t *testing.T) {
 	// deletes the buckets a running control plane snapshots to.
 	if strings.Index(out, "ate-setup delete ate-system") > strings.Index(out, cleanups[0]) {
 		t.Errorf("the keep-cluster cleanup comes before the control plane's teardown:\n%s", out)
+	}
+}
+
+// When a source-build install found its Artifact Registry repository already
+// there, the summary must not print --delete-repository — another cluster in
+// the region may pull from it (#166) — and explains why it is kept.
+func TestSummaryKeepsAnExistingArtifactRepository(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		newCluster bool
+		repository string
+		wantNote   string
+	}{
+		{
+			name:       "new cluster default repo",
+			newCluster: true,
+			wantNote:   "ate-images existed before this install, so it is kept; add --delete-repository if nothing else uses it.",
+		},
+		{
+			name:       "existing cluster custom repo",
+			newCluster: false,
+			repository: "shared-images",
+			wantNote:   "shared-images existed before this install, so it is kept; add --repository 'shared-images' --delete-repository if nothing else uses it.",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := state.NewSetup()
+			st.ProjectID = "acme"
+			st.BucketName = "ate-snapshots-acme-us-west1-c"
+			st.ArtifactRegistryRepository = tc.repository
+			if tc.newCluster {
+				st.NewCluster(st.ClusterName)
+			} else {
+				st.SelectCluster(gcp.Cluster{Name: "my-cluster", Location: "us-west1-b"})
+			}
+
+			out := captureStdout(t, func() {
+				printSummary(&ui.App{Completed: true}, &ui.Deps{Setup: st, Builder: snapshot.NewBuilder(t.TempDir(), true)}, true)
+			})
+
+			for _, line := range strings.Split(out, "\n") {
+				if strings.Contains(line, "./tools/cleanup-gcp") && strings.Contains(line, "--delete-repository") {
+					t.Errorf("cleanup line should not delete a pre-existing repository: %s", line)
+				}
+			}
+			if strings.Contains(out, "image repository:") {
+				t.Errorf("cleanup lead should not claim it deletes the image repository:\n%s", out)
+			}
+			if !strings.Contains(out, tc.wantNote) {
+				t.Errorf("summary missing kept-repository note %q:\n%s", tc.wantNote, out)
+			}
+		})
 	}
 }
 

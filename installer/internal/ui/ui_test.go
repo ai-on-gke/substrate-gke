@@ -36,6 +36,7 @@ import (
 	"github.com/ai-on-gke/substrate-gke/installer/internal/gcp"
 	"github.com/ai-on-gke/substrate-gke/installer/internal/snapshot"
 	"github.com/ai-on-gke/substrate-gke/installer/internal/state"
+	"github.com/ai-on-gke/substrate-gke/installer/internal/steps"
 )
 
 // pump runs the model synchronously: it feeds msg, executes every returned
@@ -4574,5 +4575,52 @@ func TestHandOverLinesBreakAtTheJoins(t *testing.T) {
 		if joined := strings.ReplaceAll(strings.Join(lines, "\n"), " &&\n  ", " && "); joined != line {
 			t.Errorf("width %d: the lines do not paste back to the command:\n%s", width, joined)
 		}
+	}
+}
+
+// Bootstrap logs whether it created the Artifact Registry repository or found
+// it already there. The provision screen records that on Setup and rewords the
+// checklist row when the repository already existed (#166).
+func TestProvisionTracksArtifactRepositoryCreation(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		line        string
+		wantCreated bool
+		wantLabel   string
+	}{
+		{
+			name:        "created",
+			line:        "INFO " + snapshot.ArtifactRepositoryCreatedLine + " repository=projects/acme/locations/us-west1/repositories/ate-images",
+			wantCreated: true,
+			wantLabel:   steps.ArtifactRepositoryCreateLabel,
+		},
+		{
+			name:        "already existed",
+			line:        "INFO " + snapshot.ArtifactRepositoryExistingLine + " repository=projects/acme/locations/us-west1/repositories/ate-images",
+			wantCreated: false,
+			wantLabel:   steps.ArtifactRepositoryExistingLabel,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := state.NewSetup()
+			st.ProjectID = "acme"
+			st.NewCluster(st.ClusterName)
+			deps := &Deps{
+				Setup:   st,
+				Runner:  execx.DryRun{Delay: time.Millisecond},
+				Builder: snapshot.NewBuilder(t.TempDir(), true),
+				DryRun:  true,
+			}
+			scr := newProvisionScreen(deps)
+			scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "Step 2/10: Creating Artifact Registry repository..."}})
+			scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: tc.line}})
+			if st.CreatedArtifactRepository != tc.wantCreated {
+				t.Errorf("CreatedArtifactRepository = %v, want %v", st.CreatedArtifactRepository, tc.wantCreated)
+			}
+			view := scr.View(120)
+			if !strings.Contains(view, tc.wantLabel) {
+				t.Errorf("provision view missing %q:\n%s", tc.wantLabel, view)
+			}
+		})
 	}
 }

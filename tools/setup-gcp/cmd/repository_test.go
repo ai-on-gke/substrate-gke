@@ -15,10 +15,12 @@
 package cmd
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -82,20 +84,26 @@ func TestEnsureArtifactRepository(t *testing.T) {
 		name      string
 		responses []response
 		wantErr   string
+		wantLog   string
 	}{
-		{"existing repository", []response{get}, ""},
-		{"create and wait", []response{notFound, create, pending, done, get}, ""},
-		{"immediate completion", []response{notFound, {"POST", create.path, 200, `{"done":true}`}, get}, ""},
-		{"wrong format", []response{{"GET", repoPath, 200, `{"format":"MAVEN"}`}}, "want DOCKER"},
-		{"remote repository", []response{{"GET", repoPath, 200, `{"format":"DOCKER","mode":"REMOTE_REPOSITORY"}`}}, "want STANDARD_REPOSITORY"},
-		{"lookup denied", []response{{"GET", repoPath, 403, `{"error":{"code":403,"message":"lookup denied"}}`}}, "lookup denied"},
-		{"create denied", []response{notFound, {"POST", create.path, 403, `{"error":{"code":403,"message":"create denied"}}`}}, "create denied"},
-		{"concurrent create", []response{notFound, {"POST", create.path, 409, `{"error":{"code":409,"message":"already exists"}}`}, get}, ""},
-		{"operation failed", []response{notFound, create, {"GET", operationPath, 200, `{"done":true,"error":{"code":7,"message":"operation denied"}}`}}, "operation denied"},
-		{"poll failed", []response{notFound, create, {"GET", operationPath, 403, `{"error":{"code":403,"message":"poll denied"}}`}}, "poll denied"},
-		{"malformed operation", []response{notFound, {"POST", create.path, 200, `{}`}}, "without a name"},
+		{"existing repository", []response{get}, "", "Artifact Registry repository already exists"},
+		{"create and wait", []response{notFound, create, pending, done, get}, "", "Created Artifact Registry repository"},
+		{"immediate completion", []response{notFound, {"POST", create.path, 200, `{"done":true}`}, get}, "", "Created Artifact Registry repository"},
+		{"wrong format", []response{{"GET", repoPath, 200, `{"format":"MAVEN"}`}}, "want DOCKER", ""},
+		{"remote repository", []response{{"GET", repoPath, 200, `{"format":"DOCKER","mode":"REMOTE_REPOSITORY"}`}}, "want STANDARD_REPOSITORY", ""},
+		{"lookup denied", []response{{"GET", repoPath, 403, `{"error":{"code":403,"message":"lookup denied"}}`}}, "lookup denied", ""},
+		{"create denied", []response{notFound, {"POST", create.path, 403, `{"error":{"code":403,"message":"create denied"}}`}}, "create denied", ""},
+		{"concurrent create", []response{notFound, {"POST", create.path, 409, `{"error":{"code":409,"message":"already exists"}}`}, get}, "", "Artifact Registry repository already exists"},
+		{"operation failed", []response{notFound, create, {"GET", operationPath, 200, `{"done":true,"error":{"code":7,"message":"operation denied"}}`}}, "operation denied", ""},
+		{"poll failed", []response{notFound, create, {"GET", operationPath, 403, `{"error":{"code":403,"message":"poll denied"}}`}}, "poll denied", ""},
+		{"malformed operation", []response{notFound, {"POST", create.path, 200, `{}`}}, "without a name", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			prev := slog.Default()
+			slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+			t.Cleanup(func() { slog.SetDefault(prev) })
+
 			var calls []string
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				index := len(calls)
@@ -140,6 +148,9 @@ func TestEnsureArtifactRepository(t *testing.T) {
 			}
 			if len(calls) != len(tc.responses) {
 				t.Errorf("got %d requests, want %d: %v", len(calls), len(tc.responses), calls)
+			}
+			if tc.wantLog != "" && !strings.Contains(logs.String(), tc.wantLog) {
+				t.Errorf("logs = %q, want %q", logs.String(), tc.wantLog)
 			}
 		})
 	}

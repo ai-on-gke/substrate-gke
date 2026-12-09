@@ -55,8 +55,26 @@ func newProvisionScreen(deps *Deps) *provisionScreen {
 	}
 }
 
+func (s *provisionScreen) resetArtifactRepository() {
+	s.deps.Setup.CreatedArtifactRepository = false
+	for i := range s.comp.items {
+		if s.comp.items[i].Label == steps.ArtifactRepositoryExistingLabel {
+			s.comp.items[i].Label = steps.ArtifactRepositoryCreateLabel
+		}
+	}
+}
+
+func (s *provisionScreen) setArtifactRepositoryLabel(label string) {
+	for i := range s.comp.items {
+		if s.comp.items[i].Label == steps.ArtifactRepositoryCreateLabel || s.comp.items[i].Label == steps.ArtifactRepositoryExistingLabel {
+			s.comp.items[i].Label = label
+		}
+	}
+}
+
 func (s *provisionScreen) Init() tea.Cmd {
 	s.dockerError = ""
+	s.resetArtifactRepository()
 	st := s.deps.Setup
 	if s.deps.DryRun || !st.CreatesArtifactRepository() || !s.deps.Builder.BuildsWithDocker(st) {
 		return s.comp.start()
@@ -106,6 +124,16 @@ func (s *provisionScreen) Update(msg tea.Msg) tea.Cmd {
 		}
 		return nil
 	}
+	if m, ok := msg.(execEvMsg); ok && m.owner == s.comp && !m.ev.Done {
+		switch {
+		case strings.Contains(m.ev.Line, snapshot.ArtifactRepositoryCreatedLine):
+			s.deps.Setup.CreatedArtifactRepository = true
+			s.setArtifactRepositoryLabel(steps.ArtifactRepositoryCreateLabel)
+		case strings.Contains(m.ev.Line, snapshot.ArtifactRepositoryExistingLine):
+			s.deps.Setup.CreatedArtifactRepository = false
+			s.setArtifactRepositoryLabel(steps.ArtifactRepositoryExistingLabel)
+		}
+	}
 	if cmd, handled := s.comp.update(msg); handled {
 		return cmd
 	}
@@ -120,6 +148,7 @@ func (s *provisionScreen) Update(msg tea.Msg) tea.Cmd {
 				return s.Init()
 			}
 			if s.comp.failed != nil {
+				s.resetArtifactRepository()
 				return s.comp.restart()
 			}
 		case "b", "esc":

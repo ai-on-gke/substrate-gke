@@ -2050,6 +2050,10 @@ func TestArtifactRegistryBootstrap(t *testing.T) {
 			if slices.Contains(spec.SimLines, "Step 2/10: Creating Artifact Registry repository...") != tc.create || !slices.Contains(spec.SimLines, fmt.Sprintf("Step %d/%d: Creating Monitoring Dashboards...", steps, steps)) {
 				t.Errorf("unexpected bootstrap output: %v", spec.SimLines)
 			}
+			if slices.Contains(spec.SimLines, ArtifactRepositoryCreatedLine) != tc.create {
+				t.Errorf("bootstrap sim lines created marker mismatch: %v", spec.SimLines)
+			}
+			st.CreatedArtifactRepository = tc.create
 			if strings.Contains(b.CleanupCommand(st, CleanupComplete), "--delete-repository") != tc.create {
 				t.Errorf("cleanup does not match repository creation: %s", b.CleanupCommand(st, CleanupComplete))
 			}
@@ -2059,17 +2063,25 @@ func TestArtifactRegistryBootstrap(t *testing.T) {
 
 func TestCleanupCommandRepositoryOptions(t *testing.T) {
 	b := NewBuilder(t.TempDir(), true)
-	for _, tc := range []struct{ name, repository, registry, imageRepo, suffix string }{
-		{"default repository", "", "", "", " --delete-repository"},
-		{"explicit default", "ate-images", "", "", " --delete-repository"},
-		{"custom repository", "build-images", "", "", " --repository 'build-images' --delete-repository"},
-		{"custom registry", "build-images", "registry.example.com/shared", "", ""},
-		{"prebuilt images", "build-images", "", testImageRepo, ""},
+	for _, tc := range []struct {
+		name, repository, registry, imageRepo string
+		created                               bool
+		suffix                                string
+	}{
+		{"default repository created", "", "", "", true, " --delete-repository"},
+		{"default repository existing", "", "", "", false, ""},
+		{"explicit default created", "ate-images", "", "", true, " --delete-repository"},
+		{"explicit default existing", "ate-images", "", "", false, ""},
+		{"custom repository created", "build-images", "", "", true, " --repository 'build-images' --delete-repository"},
+		{"custom repository existing", "build-images", "", "", false, ""},
+		{"custom registry", "build-images", "registry.example.com/shared", "", true, ""},
+		{"prebuilt images", "build-images", "", testImageRepo, true, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			st := testSetup(t)
 			st.Zone = "europe-west4-a"
 			st.ArtifactRegistryRepository, st.KoDockerRepo, st.ImageRepo = tc.repository, tc.registry, tc.imageRepo
+			st.CreatedArtifactRepository = tc.created
 			base := CleanupCommand(st.ProjectID, st.ClusterName, st.Zone, st.BucketName, CleanupComplete)
 			if got, want := b.CleanupCommand(st, CleanupComplete), base+tc.suffix; got != want {
 				t.Errorf("cleanup = %q, want %q", got, want)

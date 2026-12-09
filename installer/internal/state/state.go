@@ -337,6 +337,11 @@ type Setup struct {
 	BucketName                 string
 	KoDockerRepo               string
 	ArtifactRegistryRepository string
+	// CreatedArtifactRepository records that this run's bootstrap created the
+	// Artifact Registry repository rather than finding it already there (#166).
+	// Cleanup commands include --delete-repository only when this is true, so a
+	// teardown cannot delete a repository another cluster pulls from.
+	CreatedArtifactRepository bool
 
 	// FilestoreCSIDeployed records that the optional Filestore step
 	// installed the driver; FilestoreCSIFailed that it was run, failed, and

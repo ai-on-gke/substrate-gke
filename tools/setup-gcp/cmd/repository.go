@@ -56,13 +56,14 @@ func ensureArtifactRepository(ctx context.Context, svc *artifactregistry.Service
 	repositories := svc.Projects.Locations.Repositories
 	existing, err := repositories.Get(name).Context(ctx).Do()
 	if err == nil {
-		return checkArtifactRepository(existing)
+		return checkArtifactRepository(existing, false)
 	}
 	if !isNotFound(err) {
 		return fmt.Errorf("get artifact repository %s: %w", name, err)
 	}
 
 	slog.Info("Creating Artifact Registry repository", "repository", name)
+	created := true
 	op, err := repositories.Create(parent, &artifactregistry.Repository{
 		Format: "DOCKER",
 		Mode:   "STANDARD_REPOSITORY",
@@ -73,6 +74,7 @@ func ensureArtifactRepository(ctx context.Context, svc *artifactregistry.Service
 		if !errors.As(err, &apiErr) || apiErr.Code != 409 {
 			return fmt.Errorf("create artifact repository %s: %w", name, err)
 		}
+		created = false
 	} else if err := waitForRepositoryOperation(ctx, svc, op); err != nil {
 		return err
 	}
@@ -81,17 +83,21 @@ func ensureArtifactRepository(ctx context.Context, svc *artifactregistry.Service
 	if err != nil {
 		return fmt.Errorf("get created artifact repository %s: %w", name, err)
 	}
-	return checkArtifactRepository(existing)
+	return checkArtifactRepository(existing, created)
 }
 
-func checkArtifactRepository(repo *artifactregistry.Repository) error {
+func checkArtifactRepository(repo *artifactregistry.Repository, created bool) error {
 	if repo.Format != "DOCKER" {
 		return fmt.Errorf("artifact repository %s has format %q, want DOCKER", repo.Name, repo.Format)
 	}
 	if repo.Mode != "" && repo.Mode != "STANDARD_REPOSITORY" {
 		return fmt.Errorf("artifact repository %s has mode %q, want STANDARD_REPOSITORY for image pushes", repo.Name, repo.Mode)
 	}
-	slog.Info("Artifact Registry repository is ready", "repository", repo.Name)
+	if created {
+		slog.Info("Created Artifact Registry repository", "repository", repo.Name)
+	} else {
+		slog.Info("Artifact Registry repository already exists", "repository", repo.Name)
+	}
 	return nil
 }
 
