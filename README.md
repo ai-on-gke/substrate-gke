@@ -33,7 +33,7 @@ GKE packaging for [Agent Substrate](https://github.com/agent-substrate/substrate
 | Tool | Notes |
 |---|---|
 | `gcloud` | Authenticated, with [application-default credentials](https://cloud.google.com/docs/authentication/provide-credentials-adc) |
-| Go | 1.27.5 or later: the pinned Substrate release's `go.mod` sets `go 1.27.0` and `toolchain go1.27.5` for `go run ./cmd/ate-setup` (the installer itself builds with 1.26.4). Go 1.27.0+ works offline with `GOTOOLCHAIN=local`; an older Go works only when `GOTOOLCHAIN=auto` can download the newer toolchain. The `go` floor is checked automatically — run `make substrate-pin-check` if unsure |
+| Go | 1.27.0 or later (checked by the doctor against the pinned `go.mod`'s `go 1.27.0` directive; the installer itself builds with 1.26.4). Upstream `go.mod` also sets `toolchain go1.27.5`, so under `GOTOOLCHAIN=auto` Go downloads `1.27.5` automatically if you have an older 1.27.x (use `GOTOOLCHAIN=local` offline on 1.27.0+, or install 1.27.5+ when `GOTOOLCHAIN=path` or offline) — run `make substrate-pin-check` if unsure |
 | `git` | — |
 | `kubectl` | — |
 | `gke-gcloud-auth-plugin` | `gcloud components install gke-gcloud-auth-plugin`, or the `google-cloud-cli-gke-gcloud-auth-plugin` package when gcloud came from apt or dnf |
@@ -326,7 +326,7 @@ kubectl label namespace <namespace> ate.dev/api-access=true
 The label only opens the network path: `ate-api-server` still authenticates and authorizes
 every request. `kubectl ate` without `--endpoint` is not affected, from your machine or from
 a pod: it reaches the API through a port forward, which the NetworkPolicy does not see.
-Upstream's [authentication guide](https://github.com/agent-substrate/substrate/blob/main/docs/guides/authentication.md)
+Upstream's [authentication guide](https://github.com/agent-substrate/substrate/blob/v1.1.0-rc.1/docs/guides/authentication.md)
 covers how an in-cluster client authenticates and verifies the server's certificate.
 
 ## Where the images come from

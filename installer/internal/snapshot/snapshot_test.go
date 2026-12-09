@@ -1952,6 +1952,12 @@ func TestCheckUpgrade(t *testing.T) {
 		{"v1.1.0-rc.1", "v1.1.0", true},
 		{"v1.0.0", "v1.1.0", true},
 		{"v1.0.3", "v1.1.0", true},
+		// v1.1+ ate-setup enforces upgradepolicy (>= v1.0.0 source), rejecting
+		// pre-release sources such as v1.0.0-rc.N.
+		{"v1.0.0-rc.1", "v1.1.0-rc.1", false},
+		{"v1.0.0-rc.3", "v1.1.0-rc.1", false},
+		{"v1.0.0-rc.3", "v1.1.0", false},
+		{"v0.6.0", "v1.1.0-rc.1", false},
 		{"substrate-0123456789", "substrate-abcdef0123", true},
 		{"substrate-0123456789", "v0.6.1", true},
 		{"v0.6.0", "v0.6.0", false},
@@ -2515,11 +2521,28 @@ exit 0
 // without CSIDriverConfig, from a cluster without Substrate installed).
 func TestFilestoreAPICheckComparesTheOverlayWithTheCluster(t *testing.T) {
 	bin := t.TempDir()
-	fake := "#!/bin/sh\nif [ \"$1\" = \"get\" ] && [ \"$2\" = \"deployment\" ]; then\n  [ -n \"$FAKE_APISERVER\" ] && exit 0\n  exit 1\nfi\n[ -n \"$FAKE_SERVED\" ] || exit 1\nprintf '%s' \"$FAKE_SERVED\"\n"
+	fake := `#!/bin/sh
+if [ "$1" = "get" ] && [ "$2" = "deployment" ]; then
+  if [ -n "$FAKE_API_IMAGE" ]; then
+    printf '%s' "$FAKE_API_IMAGE"
+    exit 0
+  fi
+  exit 1
+fi
+if [ -n "$FAKE_CRD_ERR" ]; then
+  printf '%s\n' "$FAKE_CRD_ERR" >&2
+  exit 1
+fi
+if [ -z "$FAKE_SERVED" ]; then
+  echo 'Error from server (NotFound): customresourcedefinitions.apiextensions.k8s.io "csidriverconfigs.ate.dev" not found' >&2
+  exit 1
+fi
+printf '%s' "$FAKE_SERVED"
+`
 	if err := os.WriteFile(filepath.Join(bin, "kubectl"), []byte(fake), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	runWith := func(apiVersion, served, apiServer string) (string, error) {
+	runWith := func(apiVersion, served, apiImage, crdErr string) (string, error) {
 		overlay := t.TempDir()
 		manifest := "# Substrate CSIDriverConfig (" + apiVersion + ").\napiVersion: " + apiVersion + "\nkind: CSIDriverConfig\n"
 		if err := os.WriteFile(filepath.Join(overlay, "csi_driver_config.yaml"), []byte(manifest), 0o644); err != nil {
@@ -2527,12 +2550,17 @@ func TestFilestoreAPICheckComparesTheOverlayWithTheCluster(t *testing.T) {
 		}
 		cmd := exec.Command("bash", "-c", "set -euo pipefail\n"+filestoreAPICheck)
 		cmd.Dir = overlay
-		cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "FAKE_SERVED="+served, "FAKE_APISERVER="+apiServer)
+		cmd.Env = append(os.Environ(),
+			"PATH="+bin+":"+os.Getenv("PATH"),
+			"FAKE_SERVED="+served,
+			"FAKE_API_IMAGE="+apiImage,
+			"FAKE_CRD_ERR="+crdErr,
+		)
 		out, err := cmd.CombinedOutput()
 		return string(out), err
 	}
 	run := func(apiVersion, served string) (string, error) {
-		return runWith(apiVersion, served, "")
+		return runWith(apiVersion, served, "", "")
 	}
 
 	out, err := run("ate.dev/v1alpha1", "v1 ")
@@ -2542,7 +2570,7 @@ func TestFilestoreAPICheckComparesTheOverlayWithTheCluster(t *testing.T) {
 	for _, want := range []string{
 		FilestoreAPICheckLine + " (ate.dev/v1alpha1)",
 		"written against ate.dev/v1alpha1, but this cluster serves csidriverconfigs.ate.dev as: v1",
-		"Nothing was changed",
+		FilestoreNothingChangedLine,
 		"skip this step, or install a Substrate that serves ate.dev/v1alpha1",
 	} {
 		if !strings.Contains(out, want) {
@@ -2560,18 +2588,41 @@ func TestFilestoreAPICheckComparesTheOverlayWithTheCluster(t *testing.T) {
 	if out, err := run("ate.dev/v1", ""); err == nil || !strings.Contains(out, "Substrate's control plane has to be on") {
 		t.Errorf("a cluster without Substrate installed: err=%v\n%s", err, out)
 	}
-	if out, err := runWith("ate.dev/v1", "", "1"); err == nil {
-		t.Fatalf("a Substrate v1.1+ cluster without CSIDriverConfig passed:\n%s", out)
+	// Fresh Substrate v1.1+ cluster (source build without v1.1 tag, CRD absent).
+	if out, err := runWith("ate.dev/v1", "", "us-west1-docker.pkg.dev/acme/ate-images/ateapi@sha256:abc", ""); err == nil {
+		t.Fatalf("a fresh Substrate v1.1+ cluster without CSIDriverConfig passed:\n%s", out)
 	} else {
 		for _, want := range []string{
 			"Substrate v1.1 removed CSIDriverConfig in favor of CsiDriver",
-			"Nothing was changed",
+			FilestoreNothingChangedLine,
 			"issues/175",
 		} {
 			if !strings.Contains(out, want) {
-				t.Errorf("v1.1+ failure output lacks %q:\n%s", want, out)
+				t.Errorf("fresh v1.1+ failure output lacks %q:\n%s", want, out)
 			}
 		}
+	}
+	// Upgraded v1.0.x -> v1.1 cluster: old CSIDriverConfig CRD is still present,
+	// but ate-api-server runs v1.1.0-rc.1 and ignores it.
+	if out, err := runWith("ate.dev/v1", "v1 ", "ghcr.io/agent-substrate/substrate/ateapi:v1.1.0-rc.1@sha256:abc", ""); err == nil {
+		t.Fatalf("an upgraded v1.1 cluster with leftover CSIDriverConfig CRD passed:\n%s", out)
+	} else {
+		for _, want := range []string{
+			"cluster runs Substrate v1.1.0-rc.1",
+			FilestoreNothingChangedLine,
+			"issues/175",
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("upgraded v1.1+ failure output lacks %q:\n%s", want, out)
+			}
+		}
+	}
+	// Non-NotFound kubectl error (e.g. RBAC) must surface the real error rather
+	// than misdiagnosing the cluster as Substrate v1.1+.
+	if out, err := runWith("ate.dev/v1", "", "ghcr.io/agent-substrate/substrate/ateapi:v1.0.0", "Error from server (Forbidden): cannot get crds"); err == nil {
+		t.Fatalf("an RBAC failure passed:\n%s", out)
+	} else if !strings.Contains(out, "Forbidden") || strings.Contains(out, "Substrate v1.1") {
+		t.Errorf("RBAC error was misreported:\n%s", out)
 	}
 	if out, err := run("storage.k8s.io/v1", "v1 "); err == nil || !strings.Contains(out, "could not read the CSIDriverConfig apiVersion") {
 		t.Errorf("an overlay whose CSIDriverConfig is not on ate.dev: err=%v\n%s", err, out)

@@ -4548,6 +4548,41 @@ func TestFilestoreSkippedAfterAFailureIsReportedAsFailed(t *testing.T) {
 	}
 }
 
+// On the v1.1 pin (where CSIDriverConfig was removed), the Filestore screen
+// defaults to Skip with a warning, and a pre-check stop that emits
+// FilestoreNothingChangedLine is recorded as a clean skip rather than a
+// partial-apply failure.
+func TestFilestoreScreenDefaultsToSkipOnV11AndCleanPreCheckStop(t *testing.T) {
+	deps := &Deps{
+		Setup:   state.NewSetup(),
+		Runner:  execx.DryRun{Delay: time.Millisecond},
+		GCP:     &gcp.Client{DryRun: true},
+		Builder: snapshot.NewBuilder(t.TempDir(), true),
+	}
+	deps.Setup.ProjectID, deps.Setup.ClusterName = "acme", "prod"
+	deps.Setup.ImageRepo, deps.Setup.ImageTag = snapshot.ReleaseRepo, snapshot.ReleaseVersion
+
+	scr := newFilestoreScreen(deps)
+	if scr.cursor != 1 {
+		t.Fatalf("cursor on v1.1 pin = %d, want 1 (Skip)", scr.cursor)
+	}
+	if view := scr.View(100); !strings.Contains(view, "#175") {
+		t.Errorf("Filestore view on v1.1 pin missing #175 warning:\n%s", view)
+	}
+
+	// Simulate choosing [1] Install and hitting a clean pre-check stop.
+	scr.Update(key("1"))
+	scr.Update(key("enter"))
+	scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: snapshot.FilestoreNothingChangedLine, Stderr: true}})
+	scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Done: true, Err: errors.New("exit status 1")}})
+	if scr.Update(key("s")) == nil {
+		t.Fatal("[s] after pre-check stop should move on")
+	}
+	if deps.Setup.FilestoreCSIFailed || deps.Setup.FilestoreCSIDeployed {
+		t.Errorf("skip after clean pre-check stop: failed=%v deployed=%v, want both false", deps.Setup.FilestoreCSIFailed, deps.Setup.FilestoreCSIDeployed)
+	}
+}
+
 // The upgrade hand-over outgrew one panel line once it exported the
 // kubeconfig. Wider than the panel it breaks at its && joins, every line but
 // the last ending in the && that continues it, so the lines paste as the one

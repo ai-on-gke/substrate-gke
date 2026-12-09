@@ -256,6 +256,19 @@ func CheckUpgrade(installed, next string) error {
 	switch {
 	case older:
 		return fmt.Errorf("%s is older than the installed %s; the runbook's rollback covers going back", next, installed)
+	case n(to, 1) > 1 || (n(to, 1) == 1 && n(to, 2) >= 1):
+		// From Substrate v1.1, ate-setup enforces its own upgrade policy
+		// (cmd/ate-setup/internal/upgradepolicy) and rejects any source below
+		// v1.0.0 — including v1.0.0-rc.N pre-releases, which sort before v1.0.0.
+		if major == 0 || (major == 1 && minor == 0 && n(from, 3) == 0 && from[4] != "") {
+			return errors.New("from Substrate v1.1, upgrades require an installed release of v1.0.0 or later (pre-releases such as v1.0.0-rc.N need a reinstall)")
+		}
+		if n(to, 1) != major {
+			return errors.New("a new major release needs a reinstall")
+		}
+		if n(to, 2) > minor+1 {
+			return fmt.Errorf("minor releases cannot be skipped; upgrade to v%d.%d first", major, minor+1)
+		}
 	case n(to, 1) != major:
 		return errors.New("a new major release needs a reinstall")
 	case major == 0 && n(to, 2) != minor:
@@ -264,6 +277,30 @@ func CheckUpgrade(installed, next string) error {
 		return fmt.Errorf("minor releases cannot be skipped; upgrade to v%d.%d first", major, minor+1)
 	}
 	return nil
+}
+
+// TargetIsV11OrLater reports whether the Substrate target selected by b and st
+// is a v1.1.0 (including v1.1.0-rc.N) or newer release.
+func TargetIsV11OrLater(b *Builder, st *state.Setup) bool {
+	if b == nil || st == nil {
+		return false
+	}
+	var v string
+	switch {
+	case st.Prebuilt():
+		v = imageVersion(st.ImageTag)
+	case b.Managed && b.commit == Commit:
+		v = ReleaseVersion
+	default:
+		return false
+	}
+	m := releaseVersion.FindStringSubmatch(v)
+	if m == nil {
+		return false
+	}
+	major, _ := strconv.Atoi(m[1])
+	minor, _ := strconv.Atoi(m[2])
+	return major > 1 || (major == 1 && minor >= 1)
 }
 
 // comparePrerelease orders two pre-release suffixes the way semver does: a

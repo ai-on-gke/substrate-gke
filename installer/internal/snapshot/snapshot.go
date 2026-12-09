@@ -629,9 +629,16 @@ func UnsupportedDataplane() string {
 
 // dataplaneEnv passes Dataplane to ate-setup, replacing any value the caller
 // exported. The doctor has already refused another value; this keeps a run
-// that skipped it on envoy too.
+// that skipped it on envoy too. It also pins the built-in ingress/egress
+// gateways on: ate-setup from v1.1 reads ATE_INSTALL_NO_ATENET_ROUTER and
+// ATE_INSTALL_NO_ATENET_EGRESS from the environment, and either being true
+// conflicts with the allowlist and credential provider the installer sets.
 func dataplaneEnv() []string {
-	return []string{"ATE_ATENET_DATAPLANE=" + Dataplane}
+	return []string{
+		"ATE_ATENET_DATAPLANE=" + Dataplane,
+		"ATE_INSTALL_NO_ATENET_ROUTER=false",
+		"ATE_INSTALL_NO_ATENET_EGRESS=false",
+	}
 }
 
 // HasEnvoyDockerfile reports whether the Substrate tree at root builds the
@@ -1439,37 +1446,61 @@ const FilestoreAPICheckLine = "Checking the cluster serves the overlay's CSIDriv
 // managed driver is already off, so the checklist row lights either way.
 const FilestoreAddonOffLine = "The managed GKE Filestore CSI Driver addon is off; nothing to disable."
 
+// FilestoreNothingChangedLine is emitted by filestoreAPICheck whenever the
+// pre-check aborts before disabling the managed addon or touching IAM, so the
+// wizard can distinguish a clean pre-check stop from a mid-deploy failure.
+const FilestoreNothingChangedLine = "Nothing was changed: no IAM binding was granted and the managed Filestore addon was left as it is."
+
 // filestoreAPICheck runs in the overlay directory, before anything is
-// changed, and fails the step when the cluster does not serve the apiVersion
-// of the overlay's CSIDriverConfig. The overlay was written against
-// ate.dev/v1alpha1, which agent-substrate/substrate#2996 stopped serving
-// before v1.0.0-rc.1 (kubernetes-sigs/gcp-filestore-csi-driver#1416), until
-// kubernetes-sigs/gcp-filestore-csi-driver#1420 moved it to ate.dev/v1. Left
-// to deploy.sh, a mismatch was found at the Kustomize apply, after it had granted
-// roles/file.editor and the step had turned the managed addon off, and the
-// apply itself had already created the namespace, Deployment and DaemonSet
-// (#114). The version is read from the clone rather than assumed, so the
-// check follows the overlay when it moves.
+// changed, and fails the step when the cluster runs Substrate v1.1+ (which
+// removed CSIDriverConfig in favor of CsiDriver, even if an upgraded v1.0.x
+// cluster still retains the old CRD) or does not serve the apiVersion of the
+// overlay's CSIDriverConfig. Left to deploy.sh, a mismatch was found at the
+// Kustomize apply, after it had granted roles/file.editor and the step had
+// turned the managed addon off (#114).
 const filestoreAPICheck = `want=$(sed -n 's|^apiVersion:[[:space:]]*\(ate\.dev/[^[:space:]]*\).*|\1|p' csi_driver_config.yaml | head -n 1)
 if [[ -z "${want}" ]]; then
   echo "error: could not read the CSIDriverConfig apiVersion from the overlay's csi_driver_config.yaml; its layout has changed" >&2
   exit 1
 fi
 echo "` + FilestoreAPICheckLine + ` (${want})..."
-served=$(kubectl get crd csidriverconfigs.ate.dev -o jsonpath='{range .spec.versions[?(@.served==true)]}{.name}{" "}{end}' 2>/dev/null || true)
-if [[ -z "${served}" ]]; then
-  if kubectl get deployment ate-api-server -n ate-system >/dev/null 2>&1; then
-    echo "error: Substrate is running, but the cluster has no csidriverconfigs.ate.dev CRD (Substrate v1.1 removed CSIDriverConfig in favor of CsiDriver)." >&2
-    echo "Nothing was changed: no IAM binding was granted and the managed Filestore addon was left as it is." >&2
-    echo "Skip this step for now; v1.1+ Filestore support is tracked in https://github.com/ai-on-gke/substrate-gke/issues/175." >&2
+api_img=$(kubectl get deployment ate-api-server -n ate-system -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null || true)
+api_tag="${api_img%@*}"
+api_tag="${api_tag##*:}"
+if [[ "${api_tag}" =~ ^v(1\.[1-9][0-9]*|[2-9][0-9]*\.) ]]; then
+  echo "error: cluster runs Substrate ${api_tag}; Substrate v1.1+ removed CSIDriverConfig in favor of CsiDriver." >&2
+  echo "` + FilestoreNothingChangedLine + `" >&2
+  echo "Skip this step for now; v1.1+ Filestore support is tracked in https://github.com/ai-on-gke/substrate-gke/issues/175." >&2
+  exit 1
+fi
+crd_err=$(mktemp)
+served=$(kubectl get crd csidriverconfigs.ate.dev -o jsonpath='{range .spec.versions[?(@.served==true)]}{.name}{" "}{end}' 2>"${crd_err}") || crd_rc=$?
+if [[ "${crd_rc:-0}" -ne 0 ]]; then
+  if grep -qiE 'not found|NotFound' "${crd_err}"; then
+    if [[ -n "${api_img}" ]] || kubectl get deployment ate-api-server -n ate-system >/dev/null 2>&1; then
+      echo "error: Substrate is running, but the cluster has no csidriverconfigs.ate.dev CRD (Substrate v1.1 removed CSIDriverConfig in favor of CsiDriver)." >&2
+      echo "` + FilestoreNothingChangedLine + `" >&2
+      echo "Skip this step for now; v1.1+ Filestore support is tracked in https://github.com/ai-on-gke/substrate-gke/issues/175." >&2
+    else
+      echo "error: the cluster has no csidriverconfigs.ate.dev CRD; Substrate's control plane has to be on before its Filestore driver" >&2
+      echo "` + FilestoreNothingChangedLine + `" >&2
+    fi
   else
-    echo "error: the cluster has no csidriverconfigs.ate.dev CRD; Substrate's control plane has to be on before its Filestore driver" >&2
+    cat "${crd_err}" >&2
+    echo "` + FilestoreNothingChangedLine + `" >&2
   fi
+  rm -f "${crd_err}"
+  exit 1
+fi
+rm -f "${crd_err}"
+if [[ -z "${served}" ]]; then
+  echo "error: the cluster's csidriverconfigs.ate.dev CRD serves no version" >&2
+  echo "` + FilestoreNothingChangedLine + `" >&2
   exit 1
 fi
 if [[ " ${served} " != *" ${want#ate.dev/} "* ]]; then
   echo "error: the Filestore overlay's CSIDriverConfig is written against ${want}, but this cluster serves csidriverconfigs.ate.dev as: ${served% }" >&2
-  echo "Nothing was changed: no IAM binding was granted and the managed Filestore addon was left as it is." >&2
+  echo "` + FilestoreNothingChangedLine + `" >&2
   echo "The overlay and this Substrate disagree on the CSIDriverConfig version; skip this step, or install a Substrate that serves ${want}." >&2
   exit 1
 fi
