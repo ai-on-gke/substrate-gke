@@ -33,7 +33,7 @@ GKE packaging for [Agent Substrate](https://github.com/agent-substrate/substrate
 | Tool | Notes |
 |---|---|
 | `gcloud` | Authenticated, with [application-default credentials](https://cloud.google.com/docs/authentication/provide-credentials-adc) |
-| Go | 1.27.3 or later: the pinned Substrate release's `go.mod` names that toolchain for `go run ./cmd/ate-setup` (the installer itself builds with 1.26.4). An older Go works only when `GOTOOLCHAIN=auto` can download the newer one. Checked automatically — run `make substrate-pin-check` if unsure |
+| Go | 1.27.5 or later: the pinned Substrate release's `go.mod` sets `go 1.27.0` and `toolchain go1.27.5` for `go run ./cmd/ate-setup` (the installer itself builds with 1.26.4). Go 1.27.0+ works offline with `GOTOOLCHAIN=local`; an older Go works only when `GOTOOLCHAIN=auto` can download the newer toolchain. The `go` floor is checked automatically — run `make substrate-pin-check` if unsure |
 | `git` | — |
 | `kubectl` | — |
 | `gke-gcloud-auth-plugin` | `gcloud components install gke-gcloud-auth-plugin`, or the `google-cloud-cli-gke-gcloud-auth-plugin` package when gcloud came from apt or dnf |
@@ -83,7 +83,7 @@ A terminal wizard walks the steps below, running the real command it shows and s
 | 5 | ⚙️ Provision GCP resources | `setup-gcp bootstrap` — APIs, the node service account, cluster (if new), per-cluster snapshot and micro-VM asset buckets, the snapshot transfer service account, IAM grants, monitoring dashboards, and an optional image repository. Idempotent |
 | 6 | 🔐 Allow ingress clients | `make run` asks for the SPIFFE IDs of the clients the ingress router admits, prefilled from an exported `ATE_INGRESS_ALLOWED_SPIFFE_IDS`; what you enter replaces it. `make run-demo` sets the demo's driver pods instead. See [Reaching actors through the ingress router](#reaching-actors-through-the-ingress-router) |
 | 7 | 🚀 Turn on Substrate | `ate-setup deploy ate-system` — installs CRDs, the API server, controller, atenet, and atelet, plus the bundled Kubernetes Secrets credential provider for egress credential injection. Export `ATE_CREDENTIAL_PROVIDER` before starting the installer to choose another, e.g. `{"enabled":false}` to turn injection off. The ingress router gets the client allowlist from step 6. Snapshots are stored under the root of the per-cluster snapshot bucket (`SNAPSHOT_LOCATION=gs://<bucket>/`) |
-| 8 | 💾 Install Filestore CSI *(optional)* | Deploys the GCP Filestore CSI Driver from upstream's Substrate overlay. Before changing anything it checks that the cluster serves the API version the overlay's CSIDriverConfig uses, and fails there otherwise, so a mismatch stops the step before it touches IAM. On Substrate v1.0.x the overlay registers `ate.dev/v1` ([kubernetes-sigs/gcp-filestore-csi-driver#1420](https://github.com/kubernetes-sigs/gcp-filestore-csi-driver/pull/1420)); Substrate v1.1 removed `CSIDriverConfig` in favor of `CsiDriver`, so on the `v1.1.0-rc.1` pin this step currently stops at the pre-check until [#175](https://github.com/ai-on-gke/substrate-gke/issues/175) lands. If an existing cluster has GKE's managed Filestore driver on, installing turns it off first; skipping keeps it |
+| 8 | 💾 Install Filestore CSI *(optional)* | Deploys the GCP Filestore CSI Driver from upstream's Substrate overlay. Before changing anything it checks that the cluster serves the API version the overlay's CSIDriverConfig uses, and fails there otherwise, so a mismatch stops the step before it touches IAM. The overlay registers a `CSIDriverConfig` at `ate.dev/v1` ([kubernetes-sigs/gcp-filestore-csi-driver#1420](https://github.com/kubernetes-sigs/gcp-filestore-csi-driver/pull/1420)), which Substrate v1.0.x serves; Substrate v1.1 removed `CSIDriverConfig` in favor of `CsiDriver`, so on the `v1.1.0-rc.1` pin this step currently stops at the pre-check until [#175](https://github.com/ai-on-gke/substrate-gke/issues/175) lands — skip it for now. If an existing cluster has GKE's managed Filestore driver on, installing turns it off first; skipping keeps it |
 | 9 | 📈 Configure autoscaling *(optional)* | Node-pool autoscaling via `gcloud` |
 | 10 | 📦 Choose sandbox runtime *(optional)* | gVisor (installed with the control plane) or micro-VM — see [Sandbox runtimes](#sandbox-runtimes) |
 | 11 | 🎬 Deploy a demo workload *(`make run-demo` only)* | Upstream counter demo (`counter` on gVisor, or `counter-microvm` on micro-VM), plus live verification and next steps |
@@ -326,7 +326,7 @@ kubectl label namespace <namespace> ate.dev/api-access=true
 The label only opens the network path: `ate-api-server` still authenticates and authorizes
 every request. `kubectl ate` without `--endpoint` is not affected, from your machine or from
 a pod: it reaches the API through a port forward, which the NetworkPolicy does not see.
-Upstream's [authentication guide](https://github.com/agent-substrate/substrate/blob/v1.0.0/docs/guides/authentication.md)
+Upstream's [authentication guide](https://github.com/agent-substrate/substrate/blob/main/docs/guides/authentication.md)
 covers how an in-cluster client authenticates and verifies the server's certificate.
 
 ## Where the images come from

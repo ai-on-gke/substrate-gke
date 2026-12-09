@@ -1458,7 +1458,13 @@ fi
 echo "` + FilestoreAPICheckLine + ` (${want})..."
 served=$(kubectl get crd csidriverconfigs.ate.dev -o jsonpath='{range .spec.versions[?(@.served==true)]}{.name}{" "}{end}' 2>/dev/null || true)
 if [[ -z "${served}" ]]; then
-  echo "error: the cluster has no csidriverconfigs.ate.dev CRD; Substrate's control plane has to be on before its Filestore driver" >&2
+  if kubectl get deployment ate-api-server -n ate-system >/dev/null 2>&1; then
+    echo "error: Substrate is running, but the cluster has no csidriverconfigs.ate.dev CRD (Substrate v1.1 removed CSIDriverConfig in favor of CsiDriver)." >&2
+    echo "Nothing was changed: no IAM binding was granted and the managed Filestore addon was left as it is." >&2
+    echo "Skip this step for now; v1.1+ Filestore support is tracked in https://github.com/ai-on-gke/substrate-gke/issues/175." >&2
+  else
+    echo "error: the cluster has no csidriverconfigs.ate.dev CRD; Substrate's control plane has to be on before its Filestore driver" >&2
+  fi
   exit 1
 fi
 if [[ " ${served} " != *" ${want#ate.dev/} "* ]]; then
@@ -1534,11 +1540,10 @@ echo "roles/file.editor is granted to ${FILESTORE_GSA}."`
 // Past that export, the script does nothing it cannot take back until
 // filestoreAPICheck has passed: the clone and the check come first, the
 // addon update and deploy.sh (which grants IAM before it applies) after.
-// The clone is of HEAD, not a pin: no revision of the overlay serves
-// ate.dev/v1 yet, so a pin would only fix the failure in place, while HEAD
-// picks up the upstream fix when it lands and the check keeps the step
-// honest until then. After deploy.sh, filestoreGrantCheck makes sure the
-// role it may have failed to grant is there.
+// The clone is of HEAD rather than a pin until #148/#175 pin an upstream
+// revision that covers Substrate v1.1+ (CsiDriver / ExternalVolumeClass); the
+// check keeps the step honest until then. After deploy.sh, filestoreGrantCheck
+// makes sure the role it may have failed to grant is there.
 func (b *Builder) DeployFilestoreCSI(st *state.Setup) execx.Spec {
 	// Wizard answers reach this script as text, so they are quoted for the
 	// same reason the fetch preamble quotes its paths.
