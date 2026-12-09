@@ -1037,8 +1037,9 @@ func TestBuildCreateClusterRequest_NodeAutoUpgrade(t *testing.T) {
 				if !ok {
 					t.Fatalf("missing maintenance exclusion %q: %+v", noNodeUpgradesExclusionName, exclusions)
 				}
-				if got := w.GetStartTime().AsTime(); !got.Equal(fixedNow.Truncate(time.Second)) {
-					t.Errorf("exclusion startTime = %v, want %v", got, fixedNow.Truncate(time.Second))
+				wantStart := fixedNow.Add(-exclusionClockSkew).Truncate(time.Second)
+				if got := w.GetStartTime().AsTime(); !got.Equal(wantStart) {
+					t.Errorf("exclusion startTime = %v, want %v", got, wantStart)
 				}
 				if w.GetEndTime() != nil {
 					t.Errorf("exclusion endTime = %v, want nil (computed by GKE for UNTIL_END_OF_SUPPORT)", w.GetEndTime())
@@ -1167,6 +1168,28 @@ func TestPoolsAllowingAutoUpgrade(t *testing.T) {
 			want: []string{"substrate-node-pool"},
 		},
 		{
+			name: "active UNTIL_END_OF_SUPPORT exclusion within clock skew tolerance",
+			cluster: &containerpb.Cluster{
+				NodePools: []*containerpb.NodePool{workerDefault},
+				MaintenancePolicy: &containerpb.MaintenancePolicy{
+					Window: &containerpb.MaintenanceWindow{
+						MaintenanceExclusions: map[string]*containerpb.TimeWindow{
+							noNodeUpgradesExclusionName: {
+								StartTime: timestamppb.New(fixedNow.Add(3 * time.Minute)),
+								EndTime:   timestamppb.New(fixedNow.Add(24 * time.Hour)),
+								Options: &containerpb.TimeWindow_MaintenanceExclusionOptions{
+									MaintenanceExclusionOptions: &containerpb.MaintenanceExclusionOptions{
+										Scope:           containerpb.MaintenanceExclusionOptions_NO_MINOR_OR_NODE_UPGRADES,
+										EndTimeBehavior: containerpb.MaintenanceExclusionOptions_UNTIL_END_OF_SUPPORT,
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		{
 			name: "scheduled future exclusion does not block upgrades today",
 			cluster: &containerpb.Cluster{
 				NodePools: []*containerpb.NodePool{workerDefault},
@@ -1256,9 +1279,15 @@ func TestPoolsAllowingAutoUpgrade(t *testing.T) {
 			want: []string{"substrate-node-pool"},
 		},
 		{
-			name: "worker pool auto-upgrade disabled (system pools ignored by name and label)",
+			name: "all pools auto-upgrade disabled",
 			cluster: &containerpb.Cluster{
-				NodePools: []*containerpb.NodePool{workerDisabled, sysEnabled, sysByLabel},
+				NodePools: []*containerpb.NodePool{
+					workerDisabled,
+					{
+						Name:       systemInfraPoolName,
+						Management: &containerpb.NodeManagement{AutoUpgrade: false, AutoRepair: true},
+					},
+				},
 			},
 		},
 		{
@@ -1266,17 +1295,18 @@ func TestPoolsAllowingAutoUpgrade(t *testing.T) {
 			cluster: &containerpb.Cluster{},
 		},
 		{
-			name: "cluster with only system pools",
+			name: "system pools with auto-upgrade on are reported too",
 			cluster: &containerpb.Cluster{
-				NodePools: []*containerpb.NodePool{sysEnabled, sysByLabel},
+				NodePools: []*containerpb.NodePool{workerDisabled, sysEnabled, sysByLabel},
 			},
+			want: []string{systemInfraPoolName, "custom-infra-pool"},
 		},
 		{
-			name: "multiple worker pools with auto-upgrade on",
+			name: "multiple pools with auto-upgrade on",
 			cluster: &containerpb.Cluster{
 				NodePools: []*containerpb.NodePool{workerDefault, workerExtra, sysEnabled},
 			},
-			want: []string{"substrate-node-pool", "gpu-workers"},
+			want: []string{"substrate-node-pool", "gpu-workers", systemInfraPoolName},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -41,8 +41,19 @@ import (
 // worker nodes and crash awake actors (#174).
 const noNodeUpgradesExclusionName = "substrate-no-node-upgrades"
 
+// exclusionClockSkew is the tolerance applied when stamping a new maintenance
+// exclusion's start time and when checking whether an existing exclusion is
+// already active. Backdating the start time protects a new cluster immediately
+// even if the creating workstation's clock runs fast, and allowing skew on the
+// check avoids false warnings when re-running from a machine whose clock lags.
+const exclusionClockSkew = 5 * time.Minute
+
 // nowUTC returns the current UTC time; overridden in tests for determinism.
 var nowUTC = func() time.Time { return time.Now().UTC() }
+
+func clusterHasNoReleaseChannel(cluster *containerpb.Cluster) bool {
+	return cluster.GetReleaseChannel() == nil || cluster.GetReleaseChannel().GetChannel() == containerpb.ReleaseChannel_UNSPECIFIED
+}
 
 func normalizedReleaseChannel(cfg *Config) string {
 	return strings.ToLower(strings.TrimSpace(cfg.ReleaseChannel))
@@ -169,7 +180,7 @@ func buildCreateClusterRequest(parent string, cfg *Config) *containerpb.CreateCl
 				Window: &containerpb.MaintenanceWindow{
 					MaintenanceExclusions: map[string]*containerpb.TimeWindow{
 						noNodeUpgradesExclusionName: {
-							StartTime: timestamppb.New(nowUTC().Truncate(time.Second)),
+							StartTime: timestamppb.New(nowUTC().Add(-exclusionClockSkew).Truncate(time.Second)),
 							Options: &containerpb.TimeWindow_MaintenanceExclusionOptions{
 								MaintenanceExclusionOptions: &containerpb.MaintenanceExclusionOptions{
 									Scope:           containerpb.MaintenanceExclusionOptions_NO_MINOR_OR_NODE_UPGRADES,
@@ -249,26 +260,11 @@ func nestedVirtualizationEnabled(cluster *containerpb.Cluster) bool {
 	return false
 }
 
-// isSystemPool reports whether pool is one of Substrate's dedicated system
-// pools, matched by its ate.dev/workloadType label (as missingSystemPools
-// does) or its default name.
-func isSystemPool(pool *containerpb.NodePool) bool {
-	switch pool.GetConfig().GetLabels()[workloadTypeLabel] {
-	case systemInfraWorkloadType, postgresWorkloadType:
-		return true
-	}
-	switch pool.GetName() {
-	case systemInfraPoolName, postgresPoolName:
-		return true
-	}
-	return false
-}
-
-// poolsAllowingAutoUpgrade returns the names of non-system node pools on
-// cluster that GKE can automatically upgrade, either now or once a temporary
-// fixed-end exclusion expires. It returns nil only if an active
-// UNTIL_END_OF_SUPPORT exclusion blocks node upgrades or if every non-system
-// node pool has management.autoUpgrade disabled.
+// poolsAllowingAutoUpgrade returns the names of node pools on cluster that
+// GKE can automatically upgrade, either now or once a temporary fixed-end
+// exclusion expires. It returns nil only if an active UNTIL_END_OF_SUPPORT
+// exclusion blocks node upgrades or if every node pool has
+// management.autoUpgrade disabled.
 func poolsAllowingAutoUpgrade(cluster *containerpb.Cluster) []string {
 	now := nowUTC()
 	for _, w := range cluster.GetMaintenancePolicy().GetWindow().GetMaintenanceExclusions() {
@@ -282,8 +278,9 @@ func poolsAllowingAutoUpgrade(cluster *containerpb.Cluster) []string {
 		if opts.GetEndTimeBehavior() != containerpb.MaintenanceExclusionOptions_UNTIL_END_OF_SUPPORT {
 			continue
 		}
-		// A scheduled future exclusion does not prevent upgrades today.
-		if start := w.GetStartTime(); start != nil && start.AsTime().After(now) {
+		// A scheduled future exclusion does not prevent upgrades today,
+		// allowing small clock skew between the creating and checking hosts.
+		if start := w.GetStartTime(); start != nil && start.AsTime().After(now.Add(exclusionClockSkew)) {
 			continue
 		}
 		// On real GKE clusters, GetCluster populates EndTime even for
@@ -296,14 +293,38 @@ func poolsAllowingAutoUpgrade(cluster *containerpb.Cluster) []string {
 	}
 	var offending []string
 	for _, pool := range cluster.GetNodePools() {
-		if isSystemPool(pool) {
-			continue
-		}
 		if pool.GetManagement() == nil || pool.GetManagement().GetAutoUpgrade() {
 			offending = append(offending, pool.GetName())
 		}
 	}
 	return offending
+}
+
+// expiredEndOfSupportExclusion returns the name of an expired
+// NO_MINOR_OR_NODE_UPGRADES / UNTIL_END_OF_SUPPORT exclusion on cluster, if
+// any. Once a minor version reaches end of support, adding another
+// UNTIL_END_OF_SUPPORT exclusion cannot extend protection until the cluster is
+// upgraded to a newer minor version.
+func expiredEndOfSupportExclusion(cluster *containerpb.Cluster) (string, bool) {
+	now := nowUTC()
+	exclusions := cluster.GetMaintenancePolicy().GetWindow().GetMaintenanceExclusions()
+	names := make([]string, 0, len(exclusions))
+	for name := range exclusions {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	for _, name := range names {
+		w := exclusions[name]
+		opts := w.GetMaintenanceExclusionOptions()
+		if opts.GetScope() != containerpb.MaintenanceExclusionOptions_NO_MINOR_OR_NODE_UPGRADES ||
+			opts.GetEndTimeBehavior() != containerpb.MaintenanceExclusionOptions_UNTIL_END_OF_SUPPORT {
+			continue
+		}
+		if end := w.GetEndTime(); end != nil && !end.AsTime().After(now) {
+			return name, true
+		}
+	}
+	return "", false
 }
 
 // temporaryNodeExclusionEnd returns the latest end time of any active
@@ -609,7 +630,7 @@ func createClusterIdempotent(ctx context.Context, cfg *Config) error {
 
 	if offending := poolsAllowingAutoUpgrade(cluster); !cfg.AllowNodeAutoUpgrade && len(offending) > 0 {
 		var remedy string
-		if cluster.GetReleaseChannel() == nil || cluster.GetReleaseChannel().GetChannel() == containerpb.ReleaseChannel_UNSPECIFIED {
+		if clusterHasNoReleaseChannel(cluster) {
 			cmds := make([]string, 0, len(offending))
 			for _, pool := range offending {
 				cmds = append(cmds, fmt.Sprintf(
@@ -624,20 +645,17 @@ func createClusterIdempotent(ctx context.Context, cfg *Config) error {
 				cfg.ClusterName, cfg.ClusterLocation, cfg.ProjectID, noNodeUpgradesExclusionName,
 			)
 			existing := cluster.GetMaintenancePolicy().GetWindow().GetMaintenanceExclusions()[noNodeUpgradesExclusionName]
-			switch {
-			case existing != nil &&
-				existing.GetMaintenanceExclusionOptions().GetEndTimeBehavior() == containerpb.MaintenanceExclusionOptions_UNTIL_END_OF_SUPPORT &&
-				existing.GetEndTime() != nil && !existing.GetEndTime().AsTime().After(nowUTC()):
+			if expiredName, expired := expiredEndOfSupportExclusion(cluster); expired {
 				remedy = fmt.Sprintf(
 					"the cluster's minor version has reached end of support (exclusion %s expired); upgrade the cluster's minor version to re-extend the UNTIL_END_OF_SUPPORT exclusion",
-					noNodeUpgradesExclusionName,
+					expiredName,
 				)
-			case existing != nil:
+			} else if existing != nil {
 				remedy = fmt.Sprintf(
 					"gcloud container clusters update %s --location=%s --project=%s --remove-maintenance-exclusion=%s && %s",
 					cfg.ClusterName, cfg.ClusterLocation, cfg.ProjectID, noNodeUpgradesExclusionName, addCmd,
 				)
-			default:
+			} else {
 				remedy = addCmd
 			}
 		}

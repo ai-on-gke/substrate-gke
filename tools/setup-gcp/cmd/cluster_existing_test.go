@@ -399,35 +399,39 @@ func TestBootstrapLeavesExistingNodeAutoUpgradeAlone(t *testing.T) {
 	})
 
 	t.Run("existing cluster with expired UNTIL_END_OF_SUPPORT tells user to upgrade minor version", func(t *testing.T) {
-		f := newFakeGCP(t)
-		cl := syncedCluster()
-		cl.ReleaseChannel = &containerpb.ReleaseChannel{Channel: containerpb.ReleaseChannel_RAPID}
-		cl.MaintenancePolicy = &containerpb.MaintenancePolicy{
-			Window: &containerpb.MaintenanceWindow{
-				MaintenanceExclusions: map[string]*containerpb.TimeWindow{
-					noNodeUpgradesExclusionName: {
-						StartTime: timestamppb.New(nowUTC().Add(-48 * time.Hour)),
-						EndTime:   timestamppb.New(nowUTC().Add(-time.Hour)),
-						Options: &containerpb.TimeWindow_MaintenanceExclusionOptions{
-							MaintenanceExclusionOptions: &containerpb.MaintenanceExclusionOptions{
-								Scope:           containerpb.MaintenanceExclusionOptions_NO_MINOR_OR_NODE_UPGRADES,
-								EndTimeBehavior: containerpb.MaintenanceExclusionOptions_UNTIL_END_OF_SUPPORT,
+		for _, exclusionName := range []string{noNodeUpgradesExclusionName, "custom-eos-exclusion"} {
+			t.Run(exclusionName, func(t *testing.T) {
+				f := newFakeGCP(t)
+				cl := syncedCluster()
+				cl.ReleaseChannel = &containerpb.ReleaseChannel{Channel: containerpb.ReleaseChannel_RAPID}
+				cl.MaintenancePolicy = &containerpb.MaintenancePolicy{
+					Window: &containerpb.MaintenanceWindow{
+						MaintenanceExclusions: map[string]*containerpb.TimeWindow{
+							exclusionName: {
+								StartTime: timestamppb.New(nowUTC().Add(-48 * time.Hour)),
+								EndTime:   timestamppb.New(nowUTC().Add(-time.Hour)),
+								Options: &containerpb.TimeWindow_MaintenanceExclusionOptions{
+									MaintenanceExclusionOptions: &containerpb.MaintenanceExclusionOptions{
+										Scope:           containerpb.MaintenanceExclusionOptions_NO_MINOR_OR_NODE_UPGRADES,
+										EndTimeBehavior: containerpb.MaintenanceExclusionOptions_UNTIL_END_OF_SUPPORT,
+									},
+								},
 							},
 						},
 					},
-				},
-			},
-		}
-		f.cluster = cl
-		c := bootstrapConfig(t)
-		logs := captureLogs(t)
+				}
+				f.cluster = cl
+				c := bootstrapConfig(t)
+				logs := captureLogs(t)
 
-		if err := createClusterIdempotent(context.Background(), &c); err != nil {
-			t.Fatal(err)
-		}
-		out := logs.String()
-		if !strings.Contains(out, "reached end of support") || strings.Contains(out, "--add-maintenance-exclusion-name") {
-			t.Errorf("expired EoS remedy should ask to upgrade minor version, not re-add:\n%s", out)
+				if err := createClusterIdempotent(context.Background(), &c); err != nil {
+					t.Fatal(err)
+				}
+				out := logs.String()
+				if !strings.Contains(out, "reached end of support") || !strings.Contains(out, exclusionName) || strings.Contains(out, "--add-maintenance-exclusion-name") {
+					t.Errorf("expired EoS remedy should name %q and ask to upgrade minor version, not re-add:\n%s", exclusionName, out)
+				}
+			})
 		}
 	})
 }
