@@ -2113,7 +2113,9 @@ func TestArtifactRepositoryLogMarkersMatchSetupGCP(t *testing.T) {
 		t.Fatalf("read %s: %v", path, err)
 	}
 	for _, marker := range []string{
+		ArtifactRepositoryCreateAttemptLine,
 		ArtifactRepositoryCreateAcceptedLine,
+		ArtifactRepositoryCreateFailedLine,
 		ArtifactRepositoryCreatedLine,
 		ArtifactRepositoryExistingLine,
 	} {

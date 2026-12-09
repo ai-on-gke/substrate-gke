@@ -940,12 +940,16 @@ func (b *Builder) fetchSimLines() []string {
 	return []string{CachedLine + shorten(b.commit)}
 }
 
-// ArtifactRepositoryCreateAcceptedLine, ArtifactRepositoryCreatedLine and
+// ArtifactRepositoryCreateAttemptLine, ArtifactRepositoryCreateAcceptedLine,
+// ArtifactRepositoryCreateFailedLine, ArtifactRepositoryCreatedLine and
 // ArtifactRepositoryExistingLine are the messages setup-gcp logs when ensuring
 // the Artifact Registry repository: bootstrap reads them to record whether
-// this run created the repository or reused one that was already present (#166).
+// this run created the repository, reused one that was already present, or
+// cannot confirm its origin (#166).
 const (
+	ArtifactRepositoryCreateAttemptLine  = "Requesting Artifact Registry repository creation"
 	ArtifactRepositoryCreateAcceptedLine = "Accepted Artifact Registry repository creation"
+	ArtifactRepositoryCreateFailedLine   = "Artifact Registry repository creation failed"
 	ArtifactRepositoryCreatedLine        = "Created Artifact Registry repository"
 	ArtifactRepositoryExistingLine       = "Artifact Registry repository already exists"
 )

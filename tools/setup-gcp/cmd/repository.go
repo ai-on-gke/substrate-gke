@@ -27,7 +27,16 @@ import (
 	"google.golang.org/api/googleapi"
 )
 
-var repositoryNameRE = regexp.MustCompile(`^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$`)
+var (
+	repositoryNameRE       = regexp.MustCompile(`^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$`)
+	repositoryPollInterval = 2 * time.Second
+	repositoryConflictWait = 30 * time.Second
+)
+
+// errRepositoryOperationFailed marks a terminal Artifact Registry operation
+// failure (an LRO that completed with an error, or a malformed operation
+// response) as distinct from a transient poll error or context cancellation.
+var errRepositoryOperationFailed = errors.New("artifact repository creation operation failed")
 
 func validateRepositoryFlags(ctx context.Context, cfg *Config) error {
 	if err := resolveProjectID(ctx, cfg); err != nil {
@@ -63,15 +72,28 @@ func ensureArtifactRepository(ctx context.Context, svc *artifactregistry.Service
 	}
 
 	slog.Info("Creating Artifact Registry repository", "repository", name)
+	// Log an attempt marker before sending Create so that if the request drops
+	// or is cancelled before a response arrives, a retry that later observes
+	// the repository treats its origin as unconfirmed rather than pre-existing
+	// (#166). installer/internal/snapshot parses this exact log message; update
+	// snapshot.ArtifactRepositoryCreateAttemptLine in lockstep.
+	slog.Info("Requesting Artifact Registry repository creation", "repository", name)
 	created := true
 	op, err := repositories.Create(parent, &artifactregistry.Repository{
 		Format: "DOCKER",
 		Mode:   "STANDARD_REPOSITORY",
 	}).RepositoryId(cfg.ArtifactRegistryRepository).Context(ctx).Do()
 	if err != nil {
-		// Another bootstrap may have created it after our lookup.
+		// Another bootstrap (or an earlier interrupted attempt) may have
+		// created it after our lookup.
 		var apiErr *googleapi.Error
 		if !errors.As(err, &apiErr) || apiErr.Code != 409 {
+			if apiErr != nil {
+				// The server explicitly rejected the Create request, so this
+				// attempt did not create the repository. Update
+				// snapshot.ArtifactRepositoryCreateFailedLine in lockstep.
+				slog.Info("Artifact Registry repository creation failed", "repository", name)
+			}
 			return fmt.Errorf("create artifact repository %s: %w", name, err)
 		}
 		created = false
@@ -83,6 +105,12 @@ func ensureArtifactRepository(ctx context.Context, svc *artifactregistry.Service
 		// snapshot.ArtifactRepositoryCreateAcceptedLine in lockstep.
 		slog.Info("Accepted Artifact Registry repository creation", "repository", name)
 		if err := waitForRepositoryOperation(ctx, svc, op); err != nil {
+			if errors.Is(err, errRepositoryOperationFailed) {
+				// The operation itself failed rather than polling being
+				// interrupted, so clear the tentative accepted state. Update
+				// snapshot.ArtifactRepositoryCreateFailedLine in lockstep.
+				slog.Info("Artifact Registry repository creation failed", "repository", name)
+			}
 			return err
 		}
 		// Log completion before the follow-up Get and checks as well.
@@ -91,11 +119,34 @@ func ensureArtifactRepository(ctx context.Context, svc *artifactregistry.Service
 		slog.Info("Created Artifact Registry repository", "repository", name)
 	}
 
-	existing, err = repositories.Get(name).Context(ctx).Do()
+	if !created {
+		existing, err = getArtifactRepositoryAfterConflict(ctx, repositories, name)
+	} else {
+		existing, err = repositories.Get(name).Context(ctx).Do()
+	}
 	if err != nil {
 		return fmt.Errorf("get created artifact repository %s: %w", name, err)
 	}
 	return checkArtifactRepository(existing, created)
+}
+
+// getArtifactRepositoryAfterConflict fetches a repository after Create returned
+// 409 ALREADY_EXISTS. If an earlier create LRO is still finishing, Get can
+// briefly return 404 until the repository becomes visible, so retry NotFound
+// for up to repositoryConflictWait.
+func getArtifactRepositoryAfterConflict(ctx context.Context, repositories *artifactregistry.ProjectsLocationsRepositoriesService, name string) (*artifactregistry.Repository, error) {
+	deadline := time.Now().Add(repositoryConflictWait)
+	for {
+		existing, err := repositories.Get(name).Context(ctx).Do()
+		if err == nil || !isNotFound(err) || !time.Now().Before(deadline) {
+			return existing, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(repositoryPollInterval):
+		}
+	}
 }
 
 func checkArtifactRepository(repo *artifactregistry.Repository, created bool) error {
@@ -117,12 +168,12 @@ func waitForRepositoryOperation(ctx context.Context, svc *artifactregistry.Servi
 	for {
 		if op.Done {
 			if op.Error != nil {
-				return fmt.Errorf("artifact repository operation %s failed (code %d): %s", op.Name, op.Error.Code, op.Error.Message)
+				return fmt.Errorf("%w %s (code %d): %s", errRepositoryOperationFailed, op.Name, op.Error.Code, op.Error.Message)
 			}
 			return nil
 		}
 		if op.Name == "" {
-			return errors.New("artifact registry returned an unfinished operation without a name")
+			return fmt.Errorf("%w: artifact registry returned an unfinished operation without a name", errRepositoryOperationFailed)
 		}
 		name := op.Name
 		var err error
@@ -134,7 +185,7 @@ func waitForRepositoryOperation(ctx context.Context, svc *artifactregistry.Servi
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
-			case <-time.After(2 * time.Second):
+			case <-time.After(repositoryPollInterval):
 			}
 		}
 	}

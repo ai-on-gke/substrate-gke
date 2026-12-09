@@ -338,14 +338,13 @@ type Setup struct {
 	BucketName                 string
 	KoDockerRepo               string
 	ArtifactRegistryRepository string
-	// createdArtifactRepositories and existingArtifactRepositories record
-	// BuildRepository() targets observed during this run's bootstrap (#166).
-	// Keying by target preserves creation status across retries while ensuring
-	// switching to a different project, region, or repository name never
-	// inherits --delete-repository, and tracking existing targets separately
-	// distinguishes "observed already present" from "neither marker seen".
-	createdArtifactRepositories  map[string]bool
-	existingArtifactRepositories map[string]bool
+	// artifactRepositories records BuildRepository() targets observed during
+	// this run's bootstrap (#166). Keying by target preserves creation status
+	// across retries while ensuring switching to a different project, region,
+	// or repository name never inherits --delete-repository, and tracking
+	// attempt/accepted/failed/existing states separately keeps origin accurate
+	// across dropped Create calls, failed LROs, and retries.
+	artifactRepositories map[string]artifactRepoRecord
 
 	// FilestoreCSIDeployed records that the optional Filestore step
 	// installed the driver; FilestoreCSIFailed that it was run, failed, and
@@ -447,61 +446,156 @@ func (s *Setup) CreatesArtifactRepository() bool {
 	return !s.Prebuilt() && s.KoDockerRepo == ""
 }
 
+// ArtifactRepositoryTarget identifies an Artifact Registry Docker repository
+// targeted by bootstrap.
+type ArtifactRepositoryTarget struct {
+	Project string
+	Region  string
+	Name    string
+}
+
+// Repository returns the Docker registry path (<region>-docker.pkg.dev/<project>/<name>).
+func (t ArtifactRepositoryTarget) Repository() string {
+	return t.Region + "-docker.pkg.dev/" + t.Project + "/" + t.Name
+}
+
+type artifactRepoStatus int
+
+const (
+	artifactRepoUnknown artifactRepoStatus = iota
+	artifactRepoExisting
+	artifactRepoAttempted
+	artifactRepoUnconfirmed
+	artifactRepoAccepted
+	artifactRepoCreated
+)
+
+type artifactRepoRecord struct {
+	target ArtifactRepositoryTarget
+	status artifactRepoStatus
+}
+
+func (s *Setup) currentArtifactRepositoryTarget() ArtifactRepositoryTarget {
+	return ArtifactRepositoryTarget{
+		Project: s.ProjectID,
+		Region:  s.Region(),
+		Name:    s.RepositoryName(),
+	}
+}
+
+func (s *Setup) setArtifactRepositoryStatus(status artifactRepoStatus) {
+	if s.artifactRepositories == nil {
+		s.artifactRepositories = make(map[string]artifactRepoRecord)
+	}
+	s.artifactRepositories[s.BuildRepository()] = artifactRepoRecord{
+		target: s.currentArtifactRepositoryTarget(),
+		status: status,
+	}
+}
+
+// MarkArtifactRepositoryCreateAttempted records that bootstrap is about to
+// send a Create request for the current target Artifact Registry repository.
+func (s *Setup) MarkArtifactRepositoryCreateAttempted() {
+	if !s.CreatesArtifactRepository() {
+		return
+	}
+	switch s.artifactRepositories[s.BuildRepository()].status {
+	case artifactRepoAccepted, artifactRepoCreated:
+		return
+	}
+	s.setArtifactRepositoryStatus(artifactRepoAttempted)
+}
+
+// MarkArtifactRepositoryCreateAccepted records that Artifact Registry accepted
+// a Create request for the current target repository (tentatively created
+// unless the LRO later reports a terminal failure).
+func (s *Setup) MarkArtifactRepositoryCreateAccepted() {
+	if !s.CreatesArtifactRepository() {
+		return
+	}
+	if s.artifactRepositories[s.BuildRepository()].status == artifactRepoCreated {
+		return
+	}
+	s.setArtifactRepositoryStatus(artifactRepoAccepted)
+}
+
+// MarkArtifactRepositoryCreateFailed clears tentative attempt/accepted state
+// when the server explicitly rejects Create or the creation LRO fails.
+func (s *Setup) MarkArtifactRepositoryCreateFailed() {
+	if !s.CreatesArtifactRepository() {
+		return
+	}
+	switch s.artifactRepositories[s.BuildRepository()].status {
+	case artifactRepoAttempted, artifactRepoAccepted:
+		delete(s.artifactRepositories, s.BuildRepository())
+	}
+}
+
 // MarkArtifactRepositoryCreated records that this run's bootstrap created the
 // Artifact Registry repository targeted by the current setup choices.
 func (s *Setup) MarkArtifactRepositoryCreated() {
 	if !s.CreatesArtifactRepository() {
 		return
 	}
-	if s.createdArtifactRepositories == nil {
-		s.createdArtifactRepositories = make(map[string]bool)
-	}
-	s.createdArtifactRepositories[s.BuildRepository()] = true
+	s.setArtifactRepositoryStatus(artifactRepoCreated)
 }
 
-// CreatedCurrentArtifactRepository reports whether this run created the
-// Artifact Registry repository targeted by the current setup choices.
+// CreatedCurrentArtifactRepository reports whether this run created (or had
+// accepted without a terminal failure) the Artifact Registry repository
+// targeted by the current setup choices.
 func (s *Setup) CreatedCurrentArtifactRepository() bool {
-	return s.CreatesArtifactRepository() && s.createdArtifactRepositories[s.BuildRepository()]
+	if !s.CreatesArtifactRepository() {
+		return false
+	}
+	status := s.artifactRepositories[s.BuildRepository()].status
+	return status == artifactRepoCreated || status == artifactRepoAccepted
 }
 
 // MarkArtifactRepositoryExisting records that bootstrap found the current
-// target Artifact Registry repository already present.
+// target Artifact Registry repository already present. If an earlier attempt
+// in this run sent a Create request whose outcome was never confirmed, the
+// repository is marked unconfirmed rather than pre-existing.
 func (s *Setup) MarkArtifactRepositoryExisting() {
 	if !s.CreatesArtifactRepository() {
 		return
 	}
-	if s.existingArtifactRepositories == nil {
-		s.existingArtifactRepositories = make(map[string]bool)
+	switch s.artifactRepositories[s.BuildRepository()].status {
+	case artifactRepoCreated, artifactRepoAccepted:
+		return
+	case artifactRepoAttempted, artifactRepoUnconfirmed:
+		s.setArtifactRepositoryStatus(artifactRepoUnconfirmed)
+	default:
+		s.setArtifactRepositoryStatus(artifactRepoExisting)
 	}
-	s.existingArtifactRepositories[s.BuildRepository()] = true
 }
 
 // SawExistingArtifactRepository reports whether bootstrap explicitly observed
 // the current target Artifact Registry repository as already present (as
-// opposed to emitting neither created nor existing markers).
+// opposed to unconfirmed or neither marker seen).
 func (s *Setup) SawExistingArtifactRepository() bool {
-	return s.CreatesArtifactRepository() && s.existingArtifactRepositories[s.BuildRepository()]
+	return s.CreatesArtifactRepository() && s.artifactRepositories[s.BuildRepository()].status == artifactRepoExisting
 }
 
 // OtherCreatedArtifactRepositories returns any Artifact Registry repositories
 // created earlier in this run for a different project, region, or repository
-// name than the final target, sorted alphabetically.
-func (s *Setup) OtherCreatedArtifactRepositories() []string {
-	if len(s.createdArtifactRepositories) == 0 {
+// name than the final target, sorted alphabetically by repository path.
+func (s *Setup) OtherCreatedArtifactRepositories() []ArtifactRepositoryTarget {
+	if len(s.artifactRepositories) == 0 {
 		return nil
 	}
 	current := ""
 	if s.CreatesArtifactRepository() {
 		current = s.BuildRepository()
 	}
-	var other []string
-	for repo := range s.createdArtifactRepositories {
-		if repo != current {
-			other = append(other, repo)
+	var other []ArtifactRepositoryTarget
+	for key, rec := range s.artifactRepositories {
+		if key != current && (rec.status == artifactRepoCreated || rec.status == artifactRepoAccepted) {
+			other = append(other, rec.target)
 		}
 	}
-	slices.Sort(other)
+	slices.SortFunc(other, func(a, b ArtifactRepositoryTarget) int {
+		return strings.Compare(a.Repository(), b.Repository())
+	})
 	return other
 }
 

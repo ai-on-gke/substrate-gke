@@ -389,7 +389,7 @@ func TestSummaryKeepsAnExistingArtifactRepository(t *testing.T) {
 			sawExisting: true,
 			otherRepo:   "first-images",
 			wantNote:    "Artifact Registry repository shared-images was already present (not created by this run), so it is kept; add --repository 'shared-images' --delete-repository to cleanup-gcp if nothing else uses it.",
-			wantOther:   "us-west1-docker.pkg.dev/acme/first-images",
+			wantOther:   "gcloud artifacts repositories delete 'first-images' --location='us-west1' --project='acme'",
 		},
 		{
 			name:       "prebuilt install prints no kept-repository note",

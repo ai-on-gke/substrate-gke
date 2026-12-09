@@ -117,16 +117,23 @@ func (s *provisionScreen) Update(msg tea.Msg) tea.Cmd {
 	}
 	if m, ok := msg.(execEvMsg); ok && m.owner == s.comp && !m.ev.Done {
 		switch {
-		case strings.Contains(m.ev.Line, snapshot.ArtifactRepositoryCreateAcceptedLine),
-			strings.Contains(m.ev.Line, snapshot.ArtifactRepositoryCreatedLine):
+		case strings.Contains(m.ev.Line, snapshot.ArtifactRepositoryCreateAttemptLine):
+			s.deps.Setup.MarkArtifactRepositoryCreateAttempted()
+		case strings.Contains(m.ev.Line, snapshot.ArtifactRepositoryCreateAcceptedLine):
+			s.deps.Setup.MarkArtifactRepositoryCreateAccepted()
+			s.setArtifactRepositoryLabel(steps.ArtifactRepositoryCreateLabel)
+		case strings.Contains(m.ev.Line, snapshot.ArtifactRepositoryCreateFailedLine):
+			s.deps.Setup.MarkArtifactRepositoryCreateFailed()
+		case strings.Contains(m.ev.Line, snapshot.ArtifactRepositoryCreatedLine):
 			s.deps.Setup.MarkArtifactRepositoryCreated()
 			s.setArtifactRepositoryLabel(steps.ArtifactRepositoryCreateLabel)
 		case strings.Contains(m.ev.Line, snapshot.ArtifactRepositoryExistingLine):
-			// If an earlier attempt in this same run created the current
-			// target repository and a later step failed, keep it recorded as
-			// created rather than misclassifying it as pre-existing.
+			// If an earlier attempt in this same run created (or had accepted)
+			// the current target repository, keep it recorded as created; if an
+			// earlier Create request never got a response, treat it as
+			// unconfirmed rather than pre-existing.
+			s.deps.Setup.MarkArtifactRepositoryExisting()
 			if !s.deps.Setup.CreatedCurrentArtifactRepository() {
-				s.deps.Setup.MarkArtifactRepositoryExisting()
 				s.setArtifactRepositoryLabel(steps.ArtifactRepositoryExistingLabel)
 			}
 		}

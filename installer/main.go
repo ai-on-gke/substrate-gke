@@ -24,7 +24,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/term"
@@ -376,7 +375,11 @@ func printSummary(app *ui.App, deps *ui.Deps, cleaned bool) {
 		}
 	}
 	if other := st.OtherCreatedArtifactRepositories(); len(other) > 0 {
-		note("Earlier in this run, bootstrap also created Artifact Registry repository(s) not covered by the cleanup above: " + strings.Join(other, ", ") + ".")
+		note("Earlier in this run, bootstrap also created Artifact Registry repository(s) not covered by the cleanup above; delete them if nothing else uses them:")
+		for _, repo := range other {
+			command(fmt.Sprintf("gcloud artifacts repositories delete %s --location=%s --project=%s",
+				snapshot.ShellQuote(repo.Name), snapshot.ShellQuote(repo.Region), snapshot.ShellQuote(repo.Project)))
+		}
 	}
 
 	// The wizard's "Next steps" panel vanishes with the alt screen, so a demo

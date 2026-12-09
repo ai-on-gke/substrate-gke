@@ -4668,4 +4668,70 @@ func TestProvisionTracksArtifactRepositoryCreation(t *testing.T) {
 			t.Errorf("view for different pre-existing repo missing %q:\n%s", steps.ArtifactRepositoryExistingLabel, view)
 		}
 	})
+
+	t.Run("failed creation LRO clears tentative accepted status", func(t *testing.T) {
+		st := state.NewSetup()
+		st.ProjectID = "acme"
+		st.NewCluster(st.ClusterName)
+		deps := &Deps{
+			Setup:   st,
+			Runner:  execx.DryRun{Delay: time.Millisecond},
+			Builder: snapshot.NewBuilder(t.TempDir(), true),
+			DryRun:  true,
+		}
+		scr := newProvisionScreen(deps)
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "Step 2/10: Creating Artifact Registry repository..."}})
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "INFO " + snapshot.ArtifactRepositoryCreateAttemptLine}})
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "INFO " + snapshot.ArtifactRepositoryCreateAcceptedLine}})
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "INFO " + snapshot.ArtifactRepositoryCreateFailedLine}})
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Done: true, Err: errors.New("operation failed")}})
+		if st.CreatedCurrentArtifactRepository() {
+			t.Fatal("failed creation LRO left CreatedCurrentArtifactRepository() true")
+		}
+		// If the user now creates the repo by hand and retries, it is observed as pre-existing.
+		scr.Update(key("r"))
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "Step 2/10: Creating Artifact Registry repository..."}})
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "INFO " + snapshot.ArtifactRepositoryExistingLine}})
+		if st.CreatedCurrentArtifactRepository() {
+			t.Fatal("hand-created repository after failed LRO should not be marked created by this run")
+		}
+		if !st.SawExistingArtifactRepository() {
+			t.Fatal("expected SawExistingArtifactRepository() after failed LRO + hand creation")
+		}
+		// Switching targets must not report the failed repo in OtherCreatedArtifactRepositories.
+		st.ArtifactRegistryRepository = "other-repo"
+		if got := st.OtherCreatedArtifactRepositories(); len(got) != 0 {
+			t.Fatalf("OtherCreatedArtifactRepositories() = %v, want empty after failed LRO", got)
+		}
+	})
+
+	t.Run("dropped create request before response leaves retry unconfirmed rather than pre-existing", func(t *testing.T) {
+		st := state.NewSetup()
+		st.ProjectID = "acme"
+		st.NewCluster(st.ClusterName)
+		deps := &Deps{
+			Setup:   st,
+			Runner:  execx.DryRun{Delay: time.Millisecond},
+			Builder: snapshot.NewBuilder(t.TempDir(), true),
+			DryRun:  true,
+		}
+		scr := newProvisionScreen(deps)
+		// Attempt 1 sends Create, then disconnects before any response arrives.
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "Step 2/10: Creating Artifact Registry repository..."}})
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "INFO " + snapshot.ArtifactRepositoryCreateAttemptLine}})
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Done: true, Err: errors.New("connection reset")}})
+		// Attempt 2 finds the repo existing on GCP, then fails a later step.
+		scr.Update(key("r"))
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "INFO " + snapshot.ArtifactRepositoryExistingLine}})
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Done: true, Err: errors.New("bucket failed")}})
+		// Attempt 3 also finds it existing: origin must remain unconfirmed, not pre-existing.
+		scr.Update(key("r"))
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "INFO " + snapshot.ArtifactRepositoryExistingLine}})
+		if st.CreatedCurrentArtifactRepository() {
+			t.Fatal("unconfirmed retry should not mark CreatedCurrentArtifactRepository()")
+		}
+		if st.SawExistingArtifactRepository() {
+			t.Fatal("unconfirmed retry should not claim repository was pre-existing")
+		}
+	})
 }
