@@ -21,6 +21,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"cloud.google.com/go/container/apiv1/containerpb"
 	"google.golang.org/protobuf/proto"
@@ -323,6 +324,110 @@ func TestBootstrapLeavesExistingNodeAutoUpgradeAlone(t *testing.T) {
 		}
 		if out := logs.String(); strings.Contains(out, autoUpgradeWarning) {
 			t.Errorf("AllowNodeAutoUpgrade=true still warned:\n%s", out)
+		}
+	})
+
+	t.Run("existing cluster with temporary freeze warns with expiry", func(t *testing.T) {
+		f := newFakeGCP(t)
+		cl := syncedCluster()
+		cl.ReleaseChannel = &containerpb.ReleaseChannel{Channel: containerpb.ReleaseChannel_RAPID}
+		cl.MaintenancePolicy = &containerpb.MaintenancePolicy{
+			Window: &containerpb.MaintenanceWindow{
+				MaintenanceExclusions: map[string]*containerpb.TimeWindow{
+					"temp-freeze": {
+						StartTime: timestamppb.New(nowUTC().Add(-time.Hour)),
+						EndTime:   timestamppb.New(nowUTC().Add(48 * time.Hour)),
+						Options: &containerpb.TimeWindow_MaintenanceExclusionOptions{
+							MaintenanceExclusionOptions: &containerpb.MaintenanceExclusionOptions{
+								Scope: containerpb.MaintenanceExclusionOptions_NO_UPGRADES,
+							},
+						},
+					},
+				},
+			},
+		}
+		f.cluster = cl
+		c := bootstrapConfig(t)
+		logs := captureLogs(t)
+
+		if err := createClusterIdempotent(context.Background(), &c); err != nil {
+			t.Fatal(err)
+		}
+		out := logs.String()
+		for _, want := range []string{autoUpgradeWarning, "temporary_exclusion_ends="} {
+			if !strings.Contains(out, want) {
+				t.Errorf("warning lacks %q:\n%s", want, out)
+			}
+		}
+	})
+
+	t.Run("existing cluster with future exclusion using same name removes it first in remedy", func(t *testing.T) {
+		f := newFakeGCP(t)
+		cl := syncedCluster()
+		cl.ReleaseChannel = &containerpb.ReleaseChannel{Channel: containerpb.ReleaseChannel_RAPID}
+		cl.MaintenancePolicy = &containerpb.MaintenancePolicy{
+			Window: &containerpb.MaintenanceWindow{
+				MaintenanceExclusions: map[string]*containerpb.TimeWindow{
+					noNodeUpgradesExclusionName: {
+						StartTime: timestamppb.New(nowUTC().Add(24 * time.Hour)),
+						Options: &containerpb.TimeWindow_MaintenanceExclusionOptions{
+							MaintenanceExclusionOptions: &containerpb.MaintenanceExclusionOptions{
+								Scope:           containerpb.MaintenanceExclusionOptions_NO_MINOR_OR_NODE_UPGRADES,
+								EndTimeBehavior: containerpb.MaintenanceExclusionOptions_UNTIL_END_OF_SUPPORT,
+							},
+						},
+					},
+				},
+			},
+		}
+		f.cluster = cl
+		c := bootstrapConfig(t)
+		logs := captureLogs(t)
+
+		if err := createClusterIdempotent(context.Background(), &c); err != nil {
+			t.Fatal(err)
+		}
+		out := logs.String()
+		for _, want := range []string{
+			"--remove-maintenance-exclusion=" + noNodeUpgradesExclusionName,
+			"--add-maintenance-exclusion-name=" + noNodeUpgradesExclusionName,
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("warning lacks %q:\n%s", want, out)
+			}
+		}
+	})
+
+	t.Run("existing cluster with expired UNTIL_END_OF_SUPPORT tells user to upgrade minor version", func(t *testing.T) {
+		f := newFakeGCP(t)
+		cl := syncedCluster()
+		cl.ReleaseChannel = &containerpb.ReleaseChannel{Channel: containerpb.ReleaseChannel_RAPID}
+		cl.MaintenancePolicy = &containerpb.MaintenancePolicy{
+			Window: &containerpb.MaintenanceWindow{
+				MaintenanceExclusions: map[string]*containerpb.TimeWindow{
+					noNodeUpgradesExclusionName: {
+						StartTime: timestamppb.New(nowUTC().Add(-48 * time.Hour)),
+						EndTime:   timestamppb.New(nowUTC().Add(-time.Hour)),
+						Options: &containerpb.TimeWindow_MaintenanceExclusionOptions{
+							MaintenanceExclusionOptions: &containerpb.MaintenanceExclusionOptions{
+								Scope:           containerpb.MaintenanceExclusionOptions_NO_MINOR_OR_NODE_UPGRADES,
+								EndTimeBehavior: containerpb.MaintenanceExclusionOptions_UNTIL_END_OF_SUPPORT,
+							},
+						},
+					},
+				},
+			},
+		}
+		f.cluster = cl
+		c := bootstrapConfig(t)
+		logs := captureLogs(t)
+
+		if err := createClusterIdempotent(context.Background(), &c); err != nil {
+			t.Fatal(err)
+		}
+		out := logs.String()
+		if !strings.Contains(out, "reached end of support") || strings.Contains(out, "--add-maintenance-exclusion-name") {
+			t.Errorf("expired EoS remedy should ask to upgrade minor version, not re-add:\n%s", out)
 		}
 	})
 }

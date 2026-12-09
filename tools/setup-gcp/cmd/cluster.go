@@ -265,16 +265,21 @@ func isSystemPool(pool *containerpb.NodePool) bool {
 }
 
 // poolsAllowingAutoUpgrade returns the names of non-system node pools on
-// cluster that GKE can automatically upgrade right now. It returns nil if an
-// active maintenance exclusion blocks node upgrades or if every non-system
+// cluster that GKE can automatically upgrade, either now or once a temporary
+// fixed-end exclusion expires. It returns nil only if an active
+// UNTIL_END_OF_SUPPORT exclusion blocks node upgrades or if every non-system
 // node pool has management.autoUpgrade disabled.
 func poolsAllowingAutoUpgrade(cluster *containerpb.Cluster) []string {
 	now := nowUTC()
 	for _, w := range cluster.GetMaintenancePolicy().GetWindow().GetMaintenanceExclusions() {
 		opts := w.GetMaintenanceExclusionOptions()
-		scope := opts.GetScope()
-		if scope != containerpb.MaintenanceExclusionOptions_NO_MINOR_OR_NODE_UPGRADES &&
-			scope != containerpb.MaintenanceExclusionOptions_NO_UPGRADES {
+		if opts.GetScope() != containerpb.MaintenanceExclusionOptions_NO_MINOR_OR_NODE_UPGRADES {
+			continue
+		}
+		// Only UNTIL_END_OF_SUPPORT exclusions durably block node upgrades;
+		// fixed-end freezes (such as a 30-day NO_UPGRADES window) lapse and
+		// allow auto-upgrades to resume.
+		if opts.GetEndTimeBehavior() != containerpb.MaintenanceExclusionOptions_UNTIL_END_OF_SUPPORT {
 			continue
 		}
 		// A scheduled future exclusion does not prevent upgrades today.
@@ -284,15 +289,10 @@ func poolsAllowingAutoUpgrade(cluster *containerpb.Cluster) []string {
 		// On real GKE clusters, GetCluster populates EndTime even for
 		// UNTIL_END_OF_SUPPORT exclusions; once EndTime has passed, GKE
 		// resumes forced upgrades.
-		if end := w.GetEndTime(); end != nil {
-			if end.AsTime().After(now) {
-				return nil
-			}
+		if end := w.GetEndTime(); end != nil && !end.AsTime().After(now) {
 			continue
 		}
-		if opts.GetEndTimeBehavior() == containerpb.MaintenanceExclusionOptions_UNTIL_END_OF_SUPPORT {
-			return nil
-		}
+		return nil
 	}
 	var offending []string
 	for _, pool := range cluster.GetNodePools() {
@@ -304,6 +304,32 @@ func poolsAllowingAutoUpgrade(cluster *containerpb.Cluster) []string {
 		}
 	}
 	return offending
+}
+
+// temporaryNodeExclusionEnd returns the latest end time of any active
+// fixed-end exclusion covering node upgrades, so the warning can mention when
+// the temporary freeze lapses.
+func temporaryNodeExclusionEnd(cluster *containerpb.Cluster) (time.Time, bool) {
+	now := nowUTC()
+	var latest time.Time
+	for _, w := range cluster.GetMaintenancePolicy().GetWindow().GetMaintenanceExclusions() {
+		opts := w.GetMaintenanceExclusionOptions()
+		scope := opts.GetScope()
+		if scope != containerpb.MaintenanceExclusionOptions_NO_MINOR_OR_NODE_UPGRADES &&
+			scope != containerpb.MaintenanceExclusionOptions_NO_UPGRADES {
+			continue
+		}
+		if opts.GetEndTimeBehavior() == containerpb.MaintenanceExclusionOptions_UNTIL_END_OF_SUPPORT {
+			continue
+		}
+		if start := w.GetStartTime(); start != nil && start.AsTime().After(now) {
+			continue
+		}
+		if end := w.GetEndTime(); end != nil && end.AsTime().After(now) && end.AsTime().After(latest) {
+			latest = end.AsTime()
+		}
+	}
+	return latest, !latest.IsZero()
 }
 
 // nodeSysctlsConfigured reports whether any node pool carries all
@@ -593,15 +619,37 @@ func createClusterIdempotent(ctx context.Context, cfg *Config) error {
 			}
 			remedy = strings.Join(cmds, " && ")
 		} else {
-			remedy = fmt.Sprintf(
+			addCmd := fmt.Sprintf(
 				"gcloud container clusters update %s --location=%s --project=%s --add-maintenance-exclusion-name=%s --add-maintenance-exclusion-scope=no_minor_or_node_upgrades --add-maintenance-exclusion-until-end-of-support",
 				cfg.ClusterName, cfg.ClusterLocation, cfg.ProjectID, noNodeUpgradesExclusionName,
 			)
+			existing := cluster.GetMaintenancePolicy().GetWindow().GetMaintenanceExclusions()[noNodeUpgradesExclusionName]
+			switch {
+			case existing != nil &&
+				existing.GetMaintenanceExclusionOptions().GetEndTimeBehavior() == containerpb.MaintenanceExclusionOptions_UNTIL_END_OF_SUPPORT &&
+				existing.GetEndTime() != nil && !existing.GetEndTime().AsTime().After(nowUTC()):
+				remedy = fmt.Sprintf(
+					"the cluster's minor version has reached end of support (exclusion %s expired); upgrade the cluster's minor version to re-extend the UNTIL_END_OF_SUPPORT exclusion",
+					noNodeUpgradesExclusionName,
+				)
+			case existing != nil:
+				remedy = fmt.Sprintf(
+					"gcloud container clusters update %s --location=%s --project=%s --remove-maintenance-exclusion=%s && %s",
+					cfg.ClusterName, cfg.ClusterLocation, cfg.ProjectID, noNodeUpgradesExclusionName, addCmd,
+				)
+			default:
+				remedy = addCmd
+			}
 		}
-		slog.Warn("Existing cluster allows automatic node upgrades, which can drain worker nodes and crash awake actors; keeping existing maintenance settings (pass --allow-node-auto-upgrade to silence)",
+		attrs := []any{
 			slog.String("cluster", cfg.ClusterName),
 			slog.String("node_pools", strings.Join(offending, ",")),
-			slog.String("remedy", remedy))
+			slog.String("remedy", remedy),
+		}
+		if end, ok := temporaryNodeExclusionEnd(cluster); ok {
+			attrs = append(attrs, slog.String("temporary_exclusion_ends", end.UTC().Format(time.RFC3339)))
+		}
+		slog.Warn("Existing cluster allows automatic node upgrades, which can drain worker nodes and crash awake actors; keeping existing maintenance settings (pass --allow-node-auto-upgrade to silence)", attrs...)
 	}
 
 	warnMissingSystemPools(cfg, cluster)

@@ -1190,7 +1190,7 @@ func TestPoolsAllowingAutoUpgrade(t *testing.T) {
 			want: []string{"substrate-node-pool"},
 		},
 		{
-			name: "active NO_UPGRADES exclusion",
+			name: "temporary fixed-end NO_UPGRADES exclusion still warns (auto-upgrades resume when it lapses)",
 			cluster: &containerpb.Cluster{
 				NodePools: []*containerpb.NodePool{workerDefault},
 				MaintenancePolicy: &containerpb.MaintenancePolicy{
@@ -1209,6 +1209,7 @@ func TestPoolsAllowingAutoUpgrade(t *testing.T) {
 					},
 				},
 			},
+			want: []string{"substrate-node-pool"},
 		},
 		{
 			name: "expired exclusion",
