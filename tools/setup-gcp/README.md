@@ -148,8 +148,8 @@ cluster it creates and the extended channel does not allow beta APIs, so such a
 create can only fail.
 
 > [!WARNING]
-> **Turn node auto-upgrade off on any node pool that runs workers, and do not
-> use spot or preemptible nodes for them.** When a worker pod is deleted,
+> **Keep automatic node upgrades blocked on any node pool that runs workers, and
+> do not use spot or preemptible nodes for them.** When a worker pod is deleted,
 > `SIGTERM` is forwarded into the actor's containers and the control plane keeps
 > accepting a suspend for 30 minutes. An actor suspended inside that
 > window keeps its state. One still awake when the window closes is moved to
@@ -170,7 +170,8 @@ create can only fail.
 >   upgrades and minor upgrades stay paused until the minor version's end of
 >   support).
 > - On `--release-channel=none` clusters, they set `management.autoUpgrade=false`
->   on `substrate-node-pool`.
+>   on `substrate-node-pool` and any system pools (`ate-system-infra`,
+>   `ate-postgres`) they create.
 >
 > For a **pre-existing** cluster, configure this yourself — `setup-gcp` leaves
 > existing maintenance policies and node pool management settings alone. On a
@@ -180,7 +181,6 @@ create can only fail.
 > gcloud container clusters update "${CLUSTER_NAME}" \
 >   --location "${CLUSTER_LOCATION}" \
 >   --add-maintenance-exclusion-name=substrate-no-node-upgrades \
->   --add-maintenance-exclusion-start="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
 >   --add-maintenance-exclusion-scope=no_minor_or_node_upgrades \
 >   --add-maintenance-exclusion-until-end-of-support
 > ```

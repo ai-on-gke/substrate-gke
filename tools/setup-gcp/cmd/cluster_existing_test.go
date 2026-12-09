@@ -24,6 +24,7 @@ import (
 
 	"cloud.google.com/go/container/apiv1/containerpb"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 // bootstrapConfig returns the Config `setup-gcp bootstrap` runs with when
@@ -63,6 +64,21 @@ func syncedCluster() *containerpb.Cluster {
 		WorkloadIdentityConfig:     &containerpb.WorkloadIdentityConfig{WorkloadPool: "acme.svc.id.goog"},
 		EnableK8SBetaApis:          &containerpb.K8SBetaAPIConfig{EnabledApis: requiredBetaAPIs},
 		ManagedOpentelemetryConfig: &containerpb.ManagedOpenTelemetryConfig{Scope: containerpb.ManagedOpenTelemetryConfig_COLLECTION_AND_INSTRUMENTATION_COMPONENTS.Enum()},
+		MaintenancePolicy: &containerpb.MaintenancePolicy{
+			Window: &containerpb.MaintenanceWindow{
+				MaintenanceExclusions: map[string]*containerpb.TimeWindow{
+					noNodeUpgradesExclusionName: {
+						StartTime: timestamppb.New(nowUTC()),
+						Options: &containerpb.TimeWindow_MaintenanceExclusionOptions{
+							MaintenanceExclusionOptions: &containerpb.MaintenanceExclusionOptions{
+								Scope:           containerpb.MaintenanceExclusionOptions_NO_MINOR_OR_NODE_UPGRADES,
+								EndTimeBehavior: containerpb.MaintenanceExclusionOptions_UNTIL_END_OF_SUPPORT,
+							},
+						},
+					},
+				},
+			},
+		},
 		NodePools: []*containerpb.NodePool{{
 			Name: "substrate-node-pool",
 			Config: &containerpb.NodeConfig{
@@ -197,4 +213,116 @@ func TestBootstrapLeavesAnExistingBootDiskAlone(t *testing.T) {
 			t.Errorf("boot disk warning lacks %q:\n%s", want, out)
 		}
 	}
+}
+
+func TestBootstrapLeavesExistingNodeAutoUpgradeAlone(t *testing.T) {
+	const autoUpgradeWarning = "Existing cluster allows automatic node upgrades"
+
+	t.Run("create then rerun emits no warning and makes no updates", func(t *testing.T) {
+		f := newFakeGCP(t)
+		c := bootstrapConfig(t)
+		logs := captureLogs(t)
+		if err := createClusterIdempotent(context.Background(), &c); err != nil {
+			t.Fatal(err)
+		}
+		logs.Reset()
+		if err := createClusterIdempotent(context.Background(), &c); err != nil {
+			t.Fatal(err)
+		}
+		if calls := f.calls(); len(calls) != 1 {
+			t.Errorf("re-run made mutating calls %v, want none", calls[1:])
+		}
+		if out := logs.String(); strings.Contains(out, autoUpgradeWarning) {
+			t.Errorf("re-run warned unexpectedly:\n%s", out)
+		}
+	})
+
+	t.Run("existing release-channel cluster warns with exclusion command", func(t *testing.T) {
+		f := newFakeGCP(t)
+		cl := syncedCluster()
+		cl.MaintenancePolicy = nil
+		cl.ReleaseChannel = &containerpb.ReleaseChannel{Channel: containerpb.ReleaseChannel_RAPID}
+		f.cluster = cl
+		c := bootstrapConfig(t)
+		logs := captureLogs(t)
+
+		if err := createClusterIdempotent(context.Background(), &c); err != nil {
+			t.Fatal(err)
+		}
+		if calls := f.calls(); len(calls) != 0 {
+			t.Errorf("existing cluster got mutating calls %v, want none", calls)
+		}
+		out := logs.String()
+		for _, want := range []string{
+			autoUpgradeWarning,
+			"--allow-node-auto-upgrade",
+			"gcloud container clusters update substrate-test",
+			"--add-maintenance-exclusion-scope=no_minor_or_node_upgrades",
+			"--add-maintenance-exclusion-until-end-of-support",
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("warning lacks %q:\n%s", want, out)
+			}
+		}
+	})
+
+	t.Run("existing no-channel cluster names offending pools in remedy", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			rc   *containerpb.ReleaseChannel
+		}{
+			{"nil release channel", nil},
+			{"unspecified release channel", &containerpb.ReleaseChannel{Channel: containerpb.ReleaseChannel_UNSPECIFIED}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				f := newFakeGCP(t)
+				cl := syncedCluster()
+				cl.MaintenancePolicy = nil
+				cl.ReleaseChannel = tc.rc
+				cl.NodePools = append(cl.NodePools, &containerpb.NodePool{Name: "extra-workers"})
+				f.cluster = cl
+				c := bootstrapConfig(t)
+				logs := captureLogs(t)
+
+				if err := createClusterIdempotent(context.Background(), &c); err != nil {
+					t.Fatal(err)
+				}
+				if calls := f.calls(); len(calls) != 0 {
+					t.Errorf("existing cluster got mutating calls %v, want none", calls)
+				}
+				out := logs.String()
+				for _, want := range []string{
+					autoUpgradeWarning,
+					"gcloud container node-pools update substrate-node-pool",
+					"gcloud container node-pools update extra-workers",
+					"--no-enable-autoupgrade",
+				} {
+					if !strings.Contains(out, want) {
+						t.Errorf("warning lacks %q:\n%s", want, out)
+					}
+				}
+				if strings.Contains(out, "<NODE_POOL>") {
+					t.Errorf("warning should name actual pools, not <NODE_POOL>:\n%s", out)
+				}
+			})
+		}
+	})
+
+	t.Run("AllowNodeAutoUpgrade suppresses warning", func(t *testing.T) {
+		f := newFakeGCP(t)
+		cl := syncedCluster()
+		cl.MaintenancePolicy = nil
+		cl.ReleaseChannel = &containerpb.ReleaseChannel{Channel: containerpb.ReleaseChannel_RAPID}
+		f.cluster = cl
+		c := bootstrapConfig(t)
+		c.AllowNodeAutoUpgrade = true
+		logs := captureLogs(t)
+
+		if err := createClusterIdempotent(context.Background(), &c); err != nil {
+			t.Fatal(err)
+		}
+		if out := logs.String(); strings.Contains(out, autoUpgradeWarning) {
+			t.Errorf("AllowNodeAutoUpgrade=true still warned:\n%s", out)
+		}
+	})
 }

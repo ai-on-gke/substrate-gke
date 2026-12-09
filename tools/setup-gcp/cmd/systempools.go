@@ -115,7 +115,11 @@ func systemNodePools(cfg *Config) []*containerpb.NodePool {
 			}},
 		}
 		hardenNodeConfig(cfg, nc)
-		pools = append(pools, &containerpb.NodePool{Name: p.name, InitialNodeCount: 1, Config: nc})
+		pool := &containerpb.NodePool{Name: p.name, InitialNodeCount: 1, Config: nc}
+		if disablesNodePoolAutoUpgrade(cfg) {
+			pool.Management = noAutoUpgradeManagement()
+		}
+		pools = append(pools, pool)
 	}
 	return pools
 }
