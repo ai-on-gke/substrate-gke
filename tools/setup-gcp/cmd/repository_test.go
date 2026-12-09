@@ -89,6 +89,7 @@ func TestEnsureArtifactRepository(t *testing.T) {
 		{"existing repository", []response{get}, "", "Artifact Registry repository already exists"},
 		{"create and wait", []response{notFound, create, pending, done, get}, "", "Created Artifact Registry repository"},
 		{"immediate completion", []response{notFound, {"POST", create.path, 200, `{"done":true}`}, get}, "", "Created Artifact Registry repository"},
+		{"created then follow-up get failed", []response{notFound, create, done, {"GET", repoPath, 500, `{"error":{"code":500,"message":"transient"}}`}}, "transient", "Created Artifact Registry repository"},
 		{"wrong format", []response{{"GET", repoPath, 200, `{"format":"MAVEN"}`}}, "want DOCKER", ""},
 		{"remote repository", []response{{"GET", repoPath, 200, `{"format":"DOCKER","mode":"REMOTE_REPOSITORY"}`}}, "want STANDARD_REPOSITORY", ""},
 		{"lookup denied", []response{{"GET", repoPath, 403, `{"error":{"code":403,"message":"lookup denied"}}`}}, "lookup denied", ""},

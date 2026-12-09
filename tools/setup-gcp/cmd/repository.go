@@ -75,8 +75,16 @@ func ensureArtifactRepository(ctx context.Context, svc *artifactregistry.Service
 			return fmt.Errorf("create artifact repository %s: %w", name, err)
 		}
 		created = false
-	} else if err := waitForRepositoryOperation(ctx, svc, op); err != nil {
-		return err
+	} else {
+		if err := waitForRepositoryOperation(ctx, svc, op); err != nil {
+			return err
+		}
+		// Log creation as soon as the create operation completes, before the
+		// follow-up Get and checks, so a transient error there still leaves a
+		// retry knowing this run created the repository (#166).
+		// installer/internal/snapshot parses this exact log message; update
+		// snapshot.ArtifactRepositoryCreatedLine in lockstep.
+		slog.Info("Created Artifact Registry repository", "repository", name)
 	}
 
 	existing, err = repositories.Get(name).Context(ctx).Do()
@@ -93,12 +101,9 @@ func checkArtifactRepository(repo *artifactregistry.Repository, created bool) er
 	if repo.Mode != "" && repo.Mode != "STANDARD_REPOSITORY" {
 		return fmt.Errorf("artifact repository %s has mode %q, want STANDARD_REPOSITORY for image pushes", repo.Name, repo.Mode)
 	}
-	// installer/internal/snapshot parses these exact log messages to decide
-	// whether cleanup commands should include --delete-repository (#166);
-	// update snapshot.ArtifactRepositoryCreatedLine / ExistingLine in lockstep.
-	if created {
-		slog.Info("Created Artifact Registry repository", "repository", repo.Name)
-	} else {
+	if !created {
+		// installer/internal/snapshot parses this exact log message; update
+		// snapshot.ArtifactRepositoryExistingLine in lockstep.
 		slog.Info("Artifact Registry repository already exists", "repository", repo.Name)
 	}
 	return nil
