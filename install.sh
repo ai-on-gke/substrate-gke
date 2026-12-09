@@ -19,26 +19,32 @@ REPO_URL="${REPO_URL:-https://github.com/ai-on-gke/substrate-gke.git}"
 REPO_BRANCH="${REPO_BRANCH:-main}"
 
 # update_checkout moves an existing checkout to REPO_BRANCH, which is a branch
-# (main, by default) or a release tag (v1.0.0-gke.0). The checkout is the
-# shallow, single-branch clone made below, so a plain `git fetch origin <ref>`
-# leaves the ref only in FETCH_HEAD, and the checkout that follows cannot find
-# a tag, or a branch other than the one cloned. Each case is fetched into the
-# ref it is checked out from. Branch fetches are not depth-limited, so the
+# (main, by default) or a release tag (v1.0.0-gke.0). If both a branch and a
+# tag share a name on origin, the tag wins. The checkout is the shallow,
+# single-branch clone made below, so a plain `git fetch origin <ref>` leaves
+# the ref only in FETCH_HEAD, and the checkout that follows cannot find a tag,
+# or a branch other than the one cloned. Each case is fetched into the ref it
+# is checked out from. Branch fetches are not depth-limited, so the
 # fast-forward can see how the new commits connect to the old ones.
 update_checkout() {
     local dir="$1"
-    if git -C "${dir}" ls-remote --exit-code --tags origin "refs/tags/${REPO_BRANCH}" >/dev/null 2>&1; then
+    local rc=0
+    git -C "${dir}" ls-remote --exit-code --tags origin "refs/tags/${REPO_BRANCH}" >/dev/null || rc=$?
+    if [ "${rc}" -eq 0 ]; then
         git -C "${dir}" fetch --quiet --force origin "refs/tags/${REPO_BRANCH}:refs/tags/${REPO_BRANCH}"
         git -C "${dir}" -c advice.detachedHead=false checkout --quiet --detach "refs/tags/${REPO_BRANCH}"
-    else
+    elif [ "${rc}" -eq 2 ]; then
         git -C "${dir}" fetch --quiet origin "+refs/heads/${REPO_BRANCH}:refs/remotes/origin/${REPO_BRANCH}"
         if git -C "${dir}" show-ref --verify --quiet "refs/heads/${REPO_BRANCH}"; then
             git -C "${dir}" checkout --quiet "${REPO_BRANCH}"
             # As before, a local branch that has diverged is left as it is.
-            git -C "${dir}" merge --quiet --ff-only "origin/${REPO_BRANCH}" || true
+            git -C "${dir}" merge --quiet --ff-only "origin/${REPO_BRANCH}" \
+                || echo "warning: local ${REPO_BRANCH} has diverged from origin; launching it as is" >&2
         else
             git -C "${dir}" checkout --quiet -b "${REPO_BRANCH}" "origin/${REPO_BRANCH}"
         fi
+    else
+        return "${rc}"
     fi
 }
 

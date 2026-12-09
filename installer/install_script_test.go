@@ -91,7 +91,7 @@ func TestInstallScriptMovesBetweenBranchesAndTags(t *testing.T) {
 	if err := os.MkdirAll(work, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	install := func(ref, want string) {
+	runInstall := func(ref string) (string, error) {
 		t.Helper()
 		cmd := exec.CommandContext(t.Context(), "bash")
 		cmd.Dir = work // no installer/ here, so the script uses SUBSTRATE_DIR
@@ -100,12 +100,18 @@ func TestInstallScriptMovesBetweenBranchesAndTags(t *testing.T) {
 			"PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"),
 			"REPO_URL=file://"+upstream, "REPO_BRANCH="+ref, "SUBSTRATE_DIR="+checkout)
 		out, err := cmd.CombinedOutput()
-		if err != nil || !strings.Contains(string(out), "LAUNCH "+want) {
+		return string(out), err
+	}
+	install := func(ref, want string) string {
+		t.Helper()
+		out, err := runInstall(ref)
+		if err != nil || !strings.Contains(out, "LAUNCH "+want) {
 			t.Fatalf("install.sh with REPO_BRANCH=%s: %v, want a launch from %.12s\n%s", ref, err, want, out)
 		}
-		if strings.Contains(string(out), "detached HEAD") {
+		if strings.Contains(out, "detached HEAD") {
 			t.Errorf("install.sh with REPO_BRANCH=%s printed git's detached-HEAD advice:\n%s", ref, out)
 		}
+		return out
 	}
 
 	install("v1.0.0-gke.0", first)  // fresh install from a tag
@@ -121,4 +127,38 @@ func TestInstallScriptMovesBetweenBranchesAndTags(t *testing.T) {
 	install("main", second)        // fresh install from main
 	install("v1.0.0-gke.0", first) // that checkout, to a tag
 	install("main", second)        // back to main, which it has
+
+	// When a branch and a tag share a name on origin, the tag wins.
+	git("-C", upstream, "branch", "shared", first)
+	git("-C", upstream, "tag", "-a", "shared", "-m", "shared", second)
+	install("shared", second)
+
+	// A diverged local branch is kept as-is, with a warning on stderr.
+	install("main", second)
+	commit("upstream-ahead")
+	if err := os.WriteFile(filepath.Join(checkout, "local"), []byte("local"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git("-C", checkout, "add", "local")
+	git("-C", checkout, "commit", "-q", "-m", "local")
+	diverged := git("-C", checkout, "rev-parse", "HEAD")
+	out := install("main", diverged)
+	if !strings.Contains(out, "warning: local main has diverged from origin; launching it as is") {
+		t.Errorf("install.sh with diverged local branch did not warn:\n%s", out)
+	}
+
+	// An ls-remote failure (other than exit 2 / ref not found) fails with the
+	// real error instead of falling through to the branch fetch path.
+	missing := filepath.Join(dir, "missing-remote")
+	git("-C", checkout, "remote", "set-url", "origin", "file://"+missing)
+	out, err = runInstall("v1.0.0-gke.0")
+	if err == nil {
+		t.Fatalf("install.sh with broken origin succeeded unexpectedly:\n%s", out)
+	}
+	if strings.Contains(out, "couldn't find remote ref") {
+		t.Errorf("install.sh fell through to branch fetch after ls-remote error:\n%s", out)
+	}
+	if !strings.Contains(out, "Could not read from remote repository") && !strings.Contains(out, "does not appear to be a git repository") {
+		t.Errorf("install.sh did not surface ls-remote's error:\n%s", out)
+	}
 }
