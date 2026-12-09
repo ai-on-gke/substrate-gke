@@ -2053,7 +2053,9 @@ func TestArtifactRegistryBootstrap(t *testing.T) {
 			if slices.Contains(spec.SimLines, ArtifactRepositoryCreatedLine) != tc.create {
 				t.Errorf("bootstrap sim lines created marker mismatch: %v", spec.SimLines)
 			}
-			st.CreatedArtifactRepository = tc.create
+			if tc.create {
+				st.MarkArtifactRepositoryCreated()
+			}
 			if strings.Contains(b.CleanupCommand(st, CleanupComplete), "--delete-repository") != tc.create {
 				t.Errorf("cleanup does not match repository creation: %s", b.CleanupCommand(st, CleanupComplete))
 			}
@@ -2081,7 +2083,9 @@ func TestCleanupCommandRepositoryOptions(t *testing.T) {
 			st := testSetup(t)
 			st.Zone = "europe-west4-a"
 			st.ArtifactRegistryRepository, st.KoDockerRepo, st.ImageRepo = tc.repository, tc.registry, tc.imageRepo
-			st.CreatedArtifactRepository = tc.created
+			if tc.created {
+				st.MarkArtifactRepositoryCreated()
+			}
 			base := CleanupCommand(st.ProjectID, st.ClusterName, st.Zone, st.BucketName, CleanupComplete)
 			if got, want := b.CleanupCommand(st, CleanupComplete), base+tc.suffix; got != want {
 				t.Errorf("cleanup = %q, want %q", got, want)
@@ -2095,6 +2099,19 @@ func TestCleanupCommandRepositoryOptions(t *testing.T) {
 				t.Errorf("keep-cluster cleanup = %q, want %q", got, want)
 			}
 		})
+	}
+}
+
+// Guard the cross-module log contract between tools/setup-gcp and installer (#166).
+func TestArtifactRepositoryLogMarkersMatchSetupGCP(t *testing.T) {
+	src, err := os.ReadFile(filepath.Join("..", "..", "..", "tools", "setup-gcp", "cmd", "repository.go"))
+	if err != nil {
+		t.Fatalf("read tools/setup-gcp/cmd/repository.go: %v", err)
+	}
+	for _, marker := range []string{ArtifactRepositoryCreatedLine, ArtifactRepositoryExistingLine} {
+		if !strings.Contains(string(src), `"`+marker+`"`) {
+			t.Errorf("tools/setup-gcp/cmd/repository.go does not log %q", marker)
+		}
 	}
 }
 

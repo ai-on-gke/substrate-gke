@@ -340,7 +340,7 @@ func printSummary(app *ui.App, deps *ui.Deps, cleaned bool) {
 	section("Teardown, when you're done")
 	note("Delete the Substrate control plane, keeping the cluster:")
 	command(teardown)
-	deleteRepo := st.CreatesArtifactRepository() && st.CreatedArtifactRepository
+	deleteRepo := st.CreatedCurrentArtifactRepository()
 	if !st.ClusterIsNew {
 		// A cluster the user brought: the install created no cluster or
 		// node pool on it, so nothing printed here may delete it. Both
@@ -363,12 +363,12 @@ func printSummary(app *ui.App, deps *ui.Deps, cleaned bool) {
 		note(complete...)
 		command(b.CleanupCommand(st, snapshot.CleanupComplete))
 	}
-	if st.CreatesArtifactRepository() && !st.CreatedArtifactRepository {
+	if st.CreatesArtifactRepository() && !deleteRepo {
 		flag := "--delete-repository"
 		if st.RepositoryName() != "ate-images" {
 			flag = "--repository " + snapshot.ShellQuote(st.RepositoryName()) + " --delete-repository"
 		}
-		note(st.RepositoryName() + " existed before this install, so it is kept; add " + flag + " if nothing else uses it.")
+		note("Artifact Registry repository " + st.RepositoryName() + " existed before this install, so it is kept; add " + flag + " to cleanup-gcp if nothing else uses it.")
 	}
 
 	// The wizard's "Next steps" panel vanishes with the alt screen, so a demo

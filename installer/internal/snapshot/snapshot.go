@@ -580,7 +580,7 @@ func (b *Builder) FetchLabel() string {
 // when it already existed (#166).
 func (b *Builder) CleanupCommand(st *state.Setup, scope CleanupScope) string {
 	command := CleanupCommand(st.ProjectID, st.ClusterName, st.Zone, st.BucketName, scope)
-	if st.CreatesArtifactRepository() && st.CreatedArtifactRepository {
+	if st.CreatedCurrentArtifactRepository() {
 		if st.RepositoryName() != "ate-images" {
 			command += " --repository " + ShellQuote(st.RepositoryName())
 		}

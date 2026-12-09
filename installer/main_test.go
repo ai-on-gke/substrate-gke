@@ -229,7 +229,7 @@ func TestSummaryOffersAFullGCPCleanup(t *testing.T) {
 	st.ProjectID = "acme"
 	st.BucketName = "ate-snapshots-acme-us-west1-c"
 	st.NewCluster(st.ClusterName)
-	st.CreatedArtifactRepository = true
+	st.MarkArtifactRepositoryCreated()
 
 	out := captureStdout(t, func() {
 		printSummary(&ui.App{Completed: true}, &ui.Deps{Setup: st, Builder: snapshot.NewBuilder(t.TempDir(), true)}, true)
@@ -301,7 +301,7 @@ func TestSummaryNeverDeletesAClusterTheInstallDidNotCreate(t *testing.T) {
 	st.ProjectID = "acme"
 	st.BucketName = "ate-snapshots-acme-my-cluster-us-west1-b"
 	st.SelectCluster(gcp.Cluster{Name: "my-cluster", Location: "us-west1-b"})
-	st.CreatedArtifactRepository = true
+	st.MarkArtifactRepositoryCreated()
 
 	out := captureStdout(t, func() {
 		printSummary(&ui.App{Completed: true}, &ui.Deps{Setup: st, Builder: snapshot.NewBuilder(t.TempDir(), true)}, true)
@@ -356,18 +356,30 @@ func TestSummaryKeepsAnExistingArtifactRepository(t *testing.T) {
 		name       string
 		newCluster bool
 		repository string
+		koRepo     string
+		imageRepo  string
 		wantNote   string
 	}{
 		{
 			name:       "new cluster default repo",
 			newCluster: true,
-			wantNote:   "ate-images existed before this install, so it is kept; add --delete-repository if nothing else uses it.",
+			wantNote:   "Artifact Registry repository ate-images existed before this install, so it is kept; add --delete-repository to cleanup-gcp if nothing else uses it.",
 		},
 		{
 			name:       "existing cluster custom repo",
 			newCluster: false,
 			repository: "shared-images",
-			wantNote:   "shared-images existed before this install, so it is kept; add --repository 'shared-images' --delete-repository if nothing else uses it.",
+			wantNote:   "Artifact Registry repository shared-images existed before this install, so it is kept; add --repository 'shared-images' --delete-repository to cleanup-gcp if nothing else uses it.",
+		},
+		{
+			name:       "prebuilt install prints no kept-repository note",
+			newCluster: true,
+			imageRepo:  "ghcr.io/agent-substrate/substrate",
+		},
+		{
+			name:       "custom KO_DOCKER_REPO prints no kept-repository note",
+			newCluster: true,
+			koRepo:     "registry.example.com/shared",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -375,6 +387,11 @@ func TestSummaryKeepsAnExistingArtifactRepository(t *testing.T) {
 			st.ProjectID = "acme"
 			st.BucketName = "ate-snapshots-acme-us-west1-c"
 			st.ArtifactRegistryRepository = tc.repository
+			st.KoDockerRepo = tc.koRepo
+			st.ImageRepo = tc.imageRepo
+			if tc.imageRepo != "" {
+				st.ImageTag = "v1.0.0"
+			}
 			if tc.newCluster {
 				st.NewCluster(st.ClusterName)
 			} else {
@@ -393,8 +410,12 @@ func TestSummaryKeepsAnExistingArtifactRepository(t *testing.T) {
 			if strings.Contains(out, "image repository:") {
 				t.Errorf("cleanup lead should not claim it deletes the image repository:\n%s", out)
 			}
-			if !strings.Contains(out, tc.wantNote) {
-				t.Errorf("summary missing kept-repository note %q:\n%s", tc.wantNote, out)
+			if tc.wantNote != "" {
+				if !strings.Contains(out, tc.wantNote) {
+					t.Errorf("summary missing kept-repository note %q:\n%s", tc.wantNote, out)
+				}
+			} else if strings.Contains(out, "existed before this install") {
+				t.Errorf("summary should not print kept-repository note:\n%s", out)
 			}
 		})
 	}

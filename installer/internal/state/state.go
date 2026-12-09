@@ -337,11 +337,12 @@ type Setup struct {
 	BucketName                 string
 	KoDockerRepo               string
 	ArtifactRegistryRepository string
-	// CreatedArtifactRepository records that this run's bootstrap created the
-	// Artifact Registry repository rather than finding it already there (#166).
-	// Cleanup commands include --delete-repository only when this is true, so a
-	// teardown cannot delete a repository another cluster pulls from.
-	CreatedArtifactRepository bool
+	// createdArtifactRepositories records the BuildRepository() targets this
+	// run's bootstrap created rather than finding already there (#166). Keying
+	// by target preserves creation status across retries of a failed bootstrap
+	// while ensuring switching to a different project, region, or repository
+	// name that already existed never inherits --delete-repository.
+	createdArtifactRepositories map[string]bool
 
 	// FilestoreCSIDeployed records that the optional Filestore step
 	// installed the driver; FilestoreCSIFailed that it was run, failed, and
@@ -441,6 +442,24 @@ func (s *Setup) Prebuilt() bool { return s.ImageRepo != "" }
 // CreatesArtifactRepository reports whether this install provisions its build repository.
 func (s *Setup) CreatesArtifactRepository() bool {
 	return !s.Prebuilt() && s.KoDockerRepo == ""
+}
+
+// MarkArtifactRepositoryCreated records that this run's bootstrap created the
+// Artifact Registry repository targeted by the current setup choices.
+func (s *Setup) MarkArtifactRepositoryCreated() {
+	if !s.CreatesArtifactRepository() {
+		return
+	}
+	if s.createdArtifactRepositories == nil {
+		s.createdArtifactRepositories = make(map[string]bool)
+	}
+	s.createdArtifactRepositories[s.BuildRepository()] = true
+}
+
+// CreatedCurrentArtifactRepository reports whether this run created the
+// Artifact Registry repository targeted by the current setup choices.
+func (s *Setup) CreatedCurrentArtifactRepository() bool {
+	return s.CreatesArtifactRepository() && s.createdArtifactRepositories[s.BuildRepository()]
 }
 
 // BuildRepository resolves the image destination for this install.

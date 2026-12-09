@@ -55,15 +55,6 @@ func newProvisionScreen(deps *Deps) *provisionScreen {
 	}
 }
 
-func (s *provisionScreen) resetArtifactRepository() {
-	s.deps.Setup.CreatedArtifactRepository = false
-	for i := range s.comp.items {
-		if s.comp.items[i].Label == steps.ArtifactRepositoryExistingLabel {
-			s.comp.items[i].Label = steps.ArtifactRepositoryCreateLabel
-		}
-	}
-}
-
 func (s *provisionScreen) setArtifactRepositoryLabel(label string) {
 	for i := range s.comp.items {
 		if s.comp.items[i].Label == steps.ArtifactRepositoryCreateLabel || s.comp.items[i].Label == steps.ArtifactRepositoryExistingLabel {
@@ -74,7 +65,7 @@ func (s *provisionScreen) setArtifactRepositoryLabel(label string) {
 
 func (s *provisionScreen) Init() tea.Cmd {
 	s.dockerError = ""
-	s.resetArtifactRepository()
+	s.setArtifactRepositoryLabel(steps.ArtifactRepositoryCreateLabel)
 	st := s.deps.Setup
 	if s.deps.DryRun || !st.CreatesArtifactRepository() || !s.deps.Builder.BuildsWithDocker(st) {
 		return s.comp.start()
@@ -127,11 +118,15 @@ func (s *provisionScreen) Update(msg tea.Msg) tea.Cmd {
 	if m, ok := msg.(execEvMsg); ok && m.owner == s.comp && !m.ev.Done {
 		switch {
 		case strings.Contains(m.ev.Line, snapshot.ArtifactRepositoryCreatedLine):
-			s.deps.Setup.CreatedArtifactRepository = true
+			s.deps.Setup.MarkArtifactRepositoryCreated()
 			s.setArtifactRepositoryLabel(steps.ArtifactRepositoryCreateLabel)
 		case strings.Contains(m.ev.Line, snapshot.ArtifactRepositoryExistingLine):
-			s.deps.Setup.CreatedArtifactRepository = false
-			s.setArtifactRepositoryLabel(steps.ArtifactRepositoryExistingLabel)
+			// If an earlier attempt in this same run created the current
+			// target repository and a later step failed, keep it recorded as
+			// created rather than misclassifying it as pre-existing.
+			if !s.deps.Setup.CreatedCurrentArtifactRepository() {
+				s.setArtifactRepositoryLabel(steps.ArtifactRepositoryExistingLabel)
+			}
 		}
 	}
 	if cmd, handled := s.comp.update(msg); handled {
@@ -148,7 +143,7 @@ func (s *provisionScreen) Update(msg tea.Msg) tea.Cmd {
 				return s.Init()
 			}
 			if s.comp.failed != nil {
-				s.resetArtifactRepository()
+				s.setArtifactRepositoryLabel(steps.ArtifactRepositoryCreateLabel)
 				return s.comp.restart()
 			}
 		case "b", "esc":

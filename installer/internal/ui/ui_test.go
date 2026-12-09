@@ -4580,7 +4580,9 @@ func TestHandOverLinesBreakAtTheJoins(t *testing.T) {
 
 // Bootstrap logs whether it created the Artifact Registry repository or found
 // it already there. The provision screen records that on Setup and rewords the
-// checklist row when the repository already existed (#166).
+// checklist row when the repository already existed (#166). Retrying after
+// Step 2 created the repository keeps it recorded as created, while switching
+// to a different repository that already existed does not inherit that state.
 func TestProvisionTracksArtifactRepositoryCreation(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
@@ -4614,8 +4616,8 @@ func TestProvisionTracksArtifactRepositoryCreation(t *testing.T) {
 			scr := newProvisionScreen(deps)
 			scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "Step 2/10: Creating Artifact Registry repository..."}})
 			scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: tc.line}})
-			if st.CreatedArtifactRepository != tc.wantCreated {
-				t.Errorf("CreatedArtifactRepository = %v, want %v", st.CreatedArtifactRepository, tc.wantCreated)
+			if st.CreatedCurrentArtifactRepository() != tc.wantCreated {
+				t.Errorf("CreatedCurrentArtifactRepository() = %v, want %v", st.CreatedCurrentArtifactRepository(), tc.wantCreated)
 			}
 			view := scr.View(120)
 			if !strings.Contains(view, tc.wantLabel) {
@@ -4623,4 +4625,44 @@ func TestProvisionTracksArtifactRepositoryCreation(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("retry keeps created repo; switching target does not inherit it", func(t *testing.T) {
+		st := state.NewSetup()
+		st.ProjectID = "acme"
+		st.NewCluster(st.ClusterName)
+		deps := &Deps{
+			Setup:   st,
+			Runner:  execx.DryRun{Delay: time.Millisecond},
+			Builder: snapshot.NewBuilder(t.TempDir(), true),
+			DryRun:  true,
+		}
+		scr := newProvisionScreen(deps)
+		// Attempt 1 creates the repo, then fails on a later step.
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "Step 2/10: Creating Artifact Registry repository..."}})
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "INFO " + snapshot.ArtifactRepositoryCreatedLine}})
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Done: true, Err: errors.New("bucket failed")}})
+		// Retry sees "already exists" on attempt 2, but remembers attempt 1 created it.
+		scr.Update(key("r"))
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "Step 2/10: Creating Artifact Registry repository..."}})
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "INFO " + snapshot.ArtifactRepositoryExistingLine}})
+		if !st.CreatedCurrentArtifactRepository() {
+			t.Fatal("retry lost CreatedCurrentArtifactRepository() after attempt 1 created it")
+		}
+		if view := scr.View(120); !strings.Contains(view, steps.ArtifactRepositoryCreateLabel) {
+			t.Errorf("retry changed checklist label away from create:\n%s", view)
+		}
+
+		// Backing out and targeting a different pre-existing repository must
+		// not inherit the first repository's created status.
+		st.ArtifactRegistryRepository = "shared-images"
+		scr2 := newProvisionScreen(deps)
+		scr2.Update(execEvMsg{owner: scr2.comp, ev: execx.Event{Line: "Step 2/10: Creating Artifact Registry repository..."}})
+		scr2.Update(execEvMsg{owner: scr2.comp, ev: execx.Event{Line: "INFO " + snapshot.ArtifactRepositoryExistingLine}})
+		if st.CreatedCurrentArtifactRepository() {
+			t.Fatal("different pre-existing repository inherited created status")
+		}
+		if view := scr2.View(120); !strings.Contains(view, steps.ArtifactRepositoryExistingLabel) {
+			t.Errorf("view for different pre-existing repo missing %q:\n%s", steps.ArtifactRepositoryExistingLabel, view)
+		}
+	})
 }

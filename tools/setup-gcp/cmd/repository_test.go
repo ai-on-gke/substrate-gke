@@ -149,8 +149,17 @@ func TestEnsureArtifactRepository(t *testing.T) {
 			if len(calls) != len(tc.responses) {
 				t.Errorf("got %d requests, want %d: %v", len(calls), len(tc.responses), calls)
 			}
-			if tc.wantLog != "" && !strings.Contains(logs.String(), tc.wantLog) {
-				t.Errorf("logs = %q, want %q", logs.String(), tc.wantLog)
+			const createdMarker = "Created Artifact Registry repository"
+			const existingMarker = "Artifact Registry repository already exists"
+			gotLogs := logs.String()
+			if tc.wantLog != "" && !strings.Contains(gotLogs, tc.wantLog) {
+				t.Errorf("logs = %q, want %q", gotLogs, tc.wantLog)
+			}
+			if tc.wantLog != createdMarker && strings.Contains(gotLogs, createdMarker) {
+				t.Errorf("logs unexpectedly contain %q: %q", createdMarker, gotLogs)
+			}
+			if tc.wantLog != existingMarker && strings.Contains(gotLogs, existingMarker) {
+				t.Errorf("logs unexpectedly contain %q: %q", existingMarker, gotLogs)
 			}
 		})
 	}

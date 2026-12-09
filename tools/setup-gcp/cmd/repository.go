@@ -93,6 +93,9 @@ func checkArtifactRepository(repo *artifactregistry.Repository, created bool) er
 	if repo.Mode != "" && repo.Mode != "STANDARD_REPOSITORY" {
 		return fmt.Errorf("artifact repository %s has mode %q, want STANDARD_REPOSITORY for image pushes", repo.Name, repo.Mode)
 	}
+	// installer/internal/snapshot parses these exact log messages to decide
+	// whether cleanup commands should include --delete-repository (#166);
+	// update snapshot.ArtifactRepositoryCreatedLine / ExistingLine in lockstep.
 	if created {
 		slog.Info("Created Artifact Registry repository", "repository", repo.Name)
 	} else {
