@@ -1513,16 +1513,16 @@ const FilestoreNothingChangedLine = "Nothing was changed: no IAM binding was gra
 // filestoreAPICheck runs in the overlay directory, before anything is changed.
 // On Substrate v1.1+ (probed via `kubectl ate get csi-drivers -o json`, matching
 // deploy.sh), it verifies that ate-api-server has the ExternalVolumes preview
-// gate enabled before disabling the managed addon or touching IAM. On Substrate
-// v1.0.x (or when v1.1+ is detected without a v1.1+ kubectl-ate), it verifies
-// the cluster serves the apiVersion of the overlay's CSIDriverConfig (#114,
-// #132, #175).
+// gate enabled (and jq is available if csi-filestore already exists) before
+// disabling the managed addon or touching IAM. On Substrate v1.0.x (or when
+// v1.1+ is detected without a v1.1+ kubectl-ate), it verifies the cluster
+// serves the apiVersion of the overlay's CSIDriverConfig (#114, #132, #175).
 const filestoreAPICheck = `echo "` + FilestoreAPICheckLine + `..."
 has_ate_api=false
 missing_kubectl_ate=false
 old_kubectl_ate=false
 if command -v kubectl-ate >/dev/null 2>&1; then
-  probe_err_file=$(mktemp)
+  probe_err_file=$(mktemp "${TMP_DIR:-/tmp}/filestore-probe.XXXXXX")
   probe_rc=0
   probe_out=$(kubectl ate get csi-drivers -o json 2>"${probe_err_file}") || probe_rc=$?
   probe_err=$(cat "${probe_err_file}")
@@ -1534,13 +1534,14 @@ if command -v kubectl-ate >/dev/null 2>&1; then
     else
       old_kubectl_ate=true
     fi
-  elif [[ "${probe_err}" == *"unknown subcommand"* ]]; then
+  elif [[ "${probe_err}" == *"unknown subcommand"* || "${probe_err}" == *"unknown command"* ]]; then
     old_kubectl_ate=true
   elif [[ "${probe_err}" == *"code = Unimplemented"* ]]; then
     has_ate_api=false
   else
     echo "error: failed to probe Substrate CsiDriver API via 'kubectl ate get csi-drivers -o json':" >&2
     printf '%s\n' "${probe_err}" >&2
+    emitted_nothing_changed=true
     echo "` + FilestoreNothingChangedLine + `" >&2
     exit 1
   fi
@@ -1548,40 +1549,51 @@ else
   missing_kubectl_ate=true
 fi
 if [[ "${has_ate_api}" == "true" ]]; then
-  if kubectl -n ate-system get deployment ate-api-server >/dev/null 2>&1; then
-    api_args=$(kubectl -n ate-system get deployment ate-api-server -o jsonpath='{range .spec.template.spec.containers[?(@.name=="ate-api-server")].args[*]}{.}{"\n"}{end}' 2>/dev/null || true)
-    has_ext_vol=false
-    prev_flag=false
-    while IFS= read -r arg; do
-      val=""
-      if [[ "${prev_flag}" == "true" ]]; then
-        val="${arg}"
-        prev_flag=false
-      elif [[ "${arg}" == --preview=* ]]; then
-        val="${arg#--preview=}"
-      elif [[ "${arg}" == "--preview" ]]; then
-        prev_flag=true
-      fi
-      if [[ -n "${val}" ]]; then
-        IFS=',' read -ra gates <<< "${val}"
-        for g in "${gates[@]}"; do
-          g="${g#"${g%%[![:space:]]*}"}"
-          g="${g%"${g##*[![:space:]]}"}"
-          if [[ "${g}" == "ExternalVolumes" || "${g}" == "ALL" ]]; then
-            has_ext_vol=true
-          fi
-        done
-      fi
-    done <<< "${api_args}"
-    if [[ "${has_ext_vol}" != "true" ]]; then
-      echo "error: Substrate v1.1+ requires the ExternalVolumes preview gate on ate-api-server to register a CsiDriver, but it is not enabled on this cluster." >&2
-      echo "` + FilestoreNothingChangedLine + `" >&2
-      echo "Redeploy Substrate with ATE_PREVIEW=ExternalVolumes (or --preview=ExternalVolumes), then retry this step." >&2
-      exit 1
-    fi
+  api_args_err_file=$(mktemp "${TMP_DIR:-/tmp}/filestore-apiserver.XXXXXX")
+  api_args_rc=0
+  api_args=$(kubectl -n ate-system get deployment ate-api-server -o jsonpath='{range .spec.template.spec.containers[?(@.name=="ate-api-server")].command[*]}{.}{"\n"}{end}{range .spec.template.spec.containers[?(@.name=="ate-api-server")].args[*]}{.}{"\n"}{end}' 2>"${api_args_err_file}") || api_args_rc=$?
+  api_args_err=$(cat "${api_args_err_file}")
+  rm -f "${api_args_err_file}"
+  if [[ "${api_args_rc}" -ne 0 ]]; then
+    echo "error: failed to inspect deployment/ate-api-server to verify the ExternalVolumes preview gate:" >&2
+    printf '%s\n' "${api_args_err}" >&2
+    emitted_nothing_changed=true
+    echo "` + FilestoreNothingChangedLine + `" >&2
+    exit 1
   fi
-  if [[ "${probe_out}" == *'"csi-filestore"'* ]] && ! command -v jq >/dev/null 2>&1; then
+  has_ext_vol=false
+  prev_flag=false
+  while IFS= read -r arg; do
+    val=""
+    if [[ "${prev_flag}" == "true" ]]; then
+      val="${arg}"
+      prev_flag=false
+    elif [[ "${arg}" == --preview=* ]]; then
+      val="${arg#--preview=}"
+    elif [[ "${arg}" == "--preview" ]]; then
+      prev_flag=true
+    fi
+    if [[ -n "${val}" ]]; then
+      IFS=',' read -ra gates <<< "${val}"
+      for g in "${gates[@]}"; do
+        g="${g#"${g%%[![:space:]]*}"}"
+        g="${g%"${g##*[![:space:]]}"}"
+        if [[ "${g}" == "ExternalVolumes" || "${g}" == "ALL" ]]; then
+          has_ext_vol=true
+        fi
+      done
+    fi
+  done <<< "${api_args}"
+  if [[ "${has_ext_vol}" != "true" ]]; then
+    echo "error: Substrate v1.1+ requires the ExternalVolumes preview gate on ate-api-server to register a CsiDriver, but it is not enabled on this cluster." >&2
+    emitted_nothing_changed=true
+    echo "` + FilestoreNothingChangedLine + `" >&2
+    echo "Redeploy Substrate with ATE_PREVIEW=ExternalVolumes (or --preview=ExternalVolumes), then retry this step." >&2
+    exit 1
+  fi
+  if [[ "${probe_out}" =~ \"name\"[[:space:]]*:[[:space:]]*\"csi-filestore\" ]] && ! command -v jq >/dev/null 2>&1; then
     echo "error: CsiDriver 'csi-filestore' already exists, and jq is required to verify or reconcile its spec." >&2
+    emitted_nothing_changed=true
     echo "` + FilestoreNothingChangedLine + `" >&2
     echo "Install jq and retry this step." >&2
     exit 1
@@ -1610,20 +1622,23 @@ else
       else
         echo "error: cluster runs Substrate ${api_ver}, which uses the v1.1+ CsiDriver API, but kubectl-ate (v1.1+) is not available on PATH." >&2
       fi
+      emitted_nothing_changed=true
       echo "` + FilestoreNothingChangedLine + `" >&2
       echo "Install kubectl-ate (v1.1+) on PATH (or run against a v1.1+ Substrate checkout) and retry." >&2
       exit 1
     fi
   fi
-  want=$(sed -n 's|^apiVersion:[[:space:]]*\(ate\.dev/[^[:space:]]*\).*|\1|p' csi_driver_config.yaml | head -n 1)
+  want=$(awk '/^apiVersion:[[:space:]]*ate\.dev\// { sub(/^apiVersion:[[:space:]]*/, ""); sub(/[[:space:]].*/, ""); print; exit }' csi_driver_config.yaml 2>/dev/null || true)
   if [[ -z "${want}" ]]; then
     echo "error: could not read the CSIDriverConfig apiVersion from the overlay's csi_driver_config.yaml; its layout has changed" >&2
+    emitted_nothing_changed=true
     echo "` + FilestoreNothingChangedLine + `" >&2
     exit 1
   fi
-  crd_err=$(mktemp)
+  crd_err=$(mktemp "${TMP_DIR:-/tmp}/filestore-crd.XXXXXX")
+  crd_rc=0
   served=$(kubectl get crd csidriverconfigs.ate.dev -o jsonpath='{range .spec.versions[?(@.served==true)]}{.name}{" "}{end}' 2>"${crd_err}") || crd_rc=$?
-  if [[ "${crd_rc:-0}" -ne 0 ]]; then
+  if [[ "${crd_rc}" -ne 0 ]]; then
     if grep -qE '\(NotFound\)|customresourcedefinitions\.apiextensions\.k8s\.io "csidriverconfigs\.ate\.dev" not found' "${crd_err}"; then
       if [[ -n "${api_img}" ]] || kubectl get deployment ate-api-server -n ate-system >/dev/null 2>&1; then
         if [[ "${old_kubectl_ate}" == "true" ]]; then
@@ -1633,14 +1648,17 @@ else
         else
           echo "error: Substrate is running, but neither the v1.1+ CsiDriver API nor the v1.0.x csidriverconfigs.ate.dev CRD is available." >&2
         fi
+        emitted_nothing_changed=true
         echo "` + FilestoreNothingChangedLine + `" >&2
         echo "Install kubectl-ate (v1.1+) on PATH (or run against a v1.1+ Substrate checkout) and retry." >&2
       else
         echo "error: the cluster has neither the Substrate v1.1+ CsiDriver API nor the csidriverconfigs.ate.dev CRD; Substrate's control plane has to be on before its Filestore driver" >&2
+        emitted_nothing_changed=true
         echo "` + FilestoreNothingChangedLine + `" >&2
       fi
     else
       cat "${crd_err}" >&2
+      emitted_nothing_changed=true
       echo "` + FilestoreNothingChangedLine + `" >&2
     fi
     rm -f "${crd_err}"
@@ -1649,11 +1667,13 @@ else
   rm -f "${crd_err}"
   if [[ -z "${served}" ]]; then
     echo "error: the cluster's csidriverconfigs.ate.dev CRD serves no version" >&2
+    emitted_nothing_changed=true
     echo "` + FilestoreNothingChangedLine + `" >&2
     exit 1
   fi
   if [[ " ${served} " != *" ${want#ate.dev/} "* ]]; then
     echo "error: the Filestore overlay's CSIDriverConfig is written against ${want}, but this cluster serves csidriverconfigs.ate.dev as: ${served% }" >&2
+    emitted_nothing_changed=true
     echo "` + FilestoreNothingChangedLine + `" >&2
     echo "The pinned Filestore overlay requires ${want} (Substrate v1.0.x) or Substrate v1.1+ (CsiDriver); skip this step, or install a Substrate release that serves ${want} or v1.1+." >&2
     exit 1
@@ -1737,40 +1757,44 @@ func (b *Builder) DeployFilestoreCSI(st *state.Setup) execx.Spec {
 	substrateRoot := ShellQuote(b.Root)
 	deployCmd := fmt.Sprintf("./deploy.sh --project-id %s", project)
 
-	script := strings.Join(append(append([]string{"set -euo pipefail"}, kubeconfigLines(st.ProjectID, st.ClusterName, st.Zone)...),
+	script := strings.Join(append([]string{
+		"set -euo pipefail",
+		`TMP_DIR=""`,
+		`changed=false`,
+		`emitted_nothing_changed=false`,
+		`cleanup_filestore() { rc=$?; [[ -n "${TMP_DIR}" ]] && rm -rf "${TMP_DIR}"; if [[ "${rc}" -ne 0 && "${changed}" == "false" && "${emitted_nothing_changed}" == "false" ]]; then echo "` + FilestoreNothingChangedLine + `" >&2; fi; }`,
+		`trap cleanup_filestore EXIT`,
+		`trap 'exit 130' INT TERM`,
+	}, append(kubeconfigLines(st.ProjectID, st.ClusterName, st.Zone),
 		`TMP_DIR=$(mktemp -d)`,
-		`trap 'rm -rf "${TMP_DIR}"' EXIT`,
 		`mkdir -p "${TMP_DIR}/gcp-filestore-csi-driver"`,
 		`git -C "${TMP_DIR}/gcp-filestore-csi-driver" init -q`,
 		`echo "Fetching Filestore CSI driver overlay (`+shorten(FilestoreOverlayCommit)+`)..."`,
-		`if ! { git -C "${TMP_DIR}/gcp-filestore-csi-driver" fetch -q --depth 1 `+FilestoreOverlayRepo+` `+FilestoreOverlayCommit+` && git -C "${TMP_DIR}/gcp-filestore-csi-driver" checkout -q FETCH_HEAD; }; then`,
-		`    echo "`+FilestoreNothingChangedLine+`" >&2`,
-		`    exit 1`,
-		`fi`,
+		`git -C "${TMP_DIR}/gcp-filestore-csi-driver" fetch -q --depth 1 `+FilestoreOverlayRepo+` `+FilestoreOverlayCommit,
+		`git -C "${TMP_DIR}/gcp-filestore-csi-driver" checkout -q FETCH_HEAD`,
 		`SUBSTRATE_ROOT=`+substrateRoot,
-		`if [[ -d "${SUBSTRATE_ROOT}/cmd/kubectl-ate" ]] && { [[ -f "${SUBSTRATE_ROOT}/cmd/kubectl-ate/internal/cmd/csi_driver.go" ]] || ! command -v kubectl-ate >/dev/null 2>&1; }; then`,
+		`if [[ -d "${SUBSTRATE_ROOT}/cmd/kubectl-ate" ]] && grep -rq "csi-drivers" "${SUBSTRATE_ROOT}/cmd/kubectl-ate" 2>/dev/null; then`,
 		`    echo "Building kubectl-ate from Substrate checkout..."`,
 		`    mkdir -p "${TMP_DIR}/bin"`,
-		`    if ! go -C "${SUBSTRATE_ROOT}" build -o "${TMP_DIR}/bin/kubectl-ate" ./cmd/kubectl-ate; then`,
-		`        echo "`+FilestoreNothingChangedLine+`" >&2`,
-		`        exit 1`,
-		`    fi`,
+		`    go -C "${SUBSTRATE_ROOT}" build -o "${TMP_DIR}/bin/kubectl-ate" ./cmd/kubectl-ate`,
 		`    export PATH="${TMP_DIR}/bin:${PATH}"`,
 		`fi`,
 		`cd "${TMP_DIR}/gcp-filestore-csi-driver/deploy/kubernetes/overlays/substrate"`,
 		filestoreAPICheck,
 		fmt.Sprintf(`FILESTORE_ADDON=$(gcloud container clusters describe %s --project=%s --location=%s --format="value(addonsConfig.gcpFilestoreCsiDriverConfig.enabled)" 2>/dev/null || true)`, cluster, project, zone),
+		`changed=true`,
 		`if [[ "${FILESTORE_ADDON}" == "True" || "${FILESTORE_ADDON}" == "true" ]]; then`,
 		`    echo "Disabling managed GKE Filestore CSI Driver addon..."`,
 		fmt.Sprintf(`    gcloud container clusters update %s --project=%s --location=%s --update-addons=GcpFilestoreCsiDriver=DISABLED`, cluster, project, zone),
 		`else`,
 		`    echo "`+FilestoreAddonOffLine+`"`,
 		`fi`,
+		`unset GCP_SERVICE_ACCOUNT VOLUMEPOOL_LOCATION VOLUMEPOOL_NAME STORAGECLASS_NAME EXTERNAL_VOLUME_CLASS`,
 		deployCmd,
 		fmt.Sprintf(`FILESTORE_PROJECT=%s`, project),
 		fmt.Sprintf(`FILESTORE_GSA=%s@%s.iam.gserviceaccount.com`, FilestoreServiceAccount, project),
 		filestoreGrantCheck,
-	), "\n")
+	)...), "\n")
 
 	v11 := TargetIsV11OrLater(b, st)
 	simLines := []string{

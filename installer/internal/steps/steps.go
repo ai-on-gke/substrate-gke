@@ -113,18 +113,19 @@ func Deploy(prebuilt bool) []ChecklistItem {
 }
 
 // FilestoreCSI tracks the phases of deploying the Filestore CSI driver
-// substrate overlay, in the order snapshot.DeployFilestoreCSI runs them: the
-// fetch and the API check first, since neither changes anything, and the
-// check fails the step before the managed addon is turned off or deploy.sh
-// grants IAM when the overlay's CSIDriverConfig is written against an API
-// version the cluster does not serve (#114). The addon row lights either
-// way — the script says so when there is nothing to disable — so a cluster
-// without the managed driver does not show it as a stall. The last row is
-// the installer's own check that deploy.sh's roles/file.editor grant took,
-// which it re-grants when IAM had not yet propagated the account (#143).
+// substrate overlay, in the order snapshot.DeployFilestoreCSI runs them: fetch
+// (and build kubectl-ate on v1.1+ trees) and the API pre-check first, since
+// neither changes anything, and the check fails the step before the managed
+// addon is turned off or deploy.sh grants IAM when the cluster does not serve
+// a compatible CSI API (v1.1+ CsiDriver with ExternalVolumes, or v1.0.x
+// CSIDriverConfig at ate.dev/v1; #114, #175). The addon row lights either way
+// — the script says so when there is nothing to disable — so a cluster without
+// the managed driver does not show it as a stall. The last row is the
+// installer's own check that deploy.sh's roles/file.editor grant took, which
+// it re-grants when IAM had not yet propagated the account (#143).
 func FilestoreCSI() []ChecklistItem {
 	return []ChecklistItem{
-		{"Fetch Filestore CSI driver overlay repository", containsAny("Cloning into", "Fetching")},
+		{"Fetch Filestore CSI overlay (and build kubectl-ate if needed)", containsAny("Cloning into", "Fetching", "Building kubectl-ate")},
 		{"Check the cluster serves a compatible Substrate CSI API", contains(snapshot.FilestoreAPICheckLine)},
 		{"Disable managed Filestore CSI driver addon (if enabled)", containsAny("Disabling managed", "GcpFilestoreCsiDriver=DISABLED", "Updating [", snapshot.FilestoreAddonOffLine)},
 		{"Configure Service Account & IAM Bindings", contains("Configuring Service Account")},

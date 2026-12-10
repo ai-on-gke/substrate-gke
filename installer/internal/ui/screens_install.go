@@ -588,6 +588,15 @@ func (s *filestoreScreen) Init() tea.Cmd      { return nil }
 func (s *filestoreScreen) CapturesText() bool { return false }
 func (s *filestoreScreen) logComp() *execComp { return s.comp }
 
+func (s *filestoreScreen) Stop() {
+	if s.comp != nil {
+		if s.comp.running() && (s.everChanged || !s.nothingChanged) {
+			s.deps.Setup.FilestoreCSIFailed = true
+		}
+		s.comp.stop()
+	}
+}
+
 func (s *filestoreScreen) Skip() tea.Cmd {
 	if s.comp != nil {
 		if s.comp.running() {

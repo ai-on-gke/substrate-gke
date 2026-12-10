@@ -4642,7 +4642,9 @@ func TestFilestoreScreenDefaultsToSkipOnV11AndCleanPreCheckStop(t *testing.T) {
 		t.Fatal("skip after prior successful deploy + rerun pre-check stop lost FilestoreCSIFailed")
 	}
 
-	// /skip (via Skip()) must not skip while the deploy command is still running.
+	// /skip (via Skip()) must not skip while the deploy command is still running,
+	// and leaving via /back (Stop()) while running marks FilestoreCSIFailed so
+	// cleanup keeps mentioning the Filestore service account.
 	deps.Setup.FilestoreCSIDeployed = false
 	deps.Setup.FilestoreCSIFailed = false
 	scrRunning := newFilestoreScreen(deps)
@@ -4651,7 +4653,10 @@ func TestFilestoreScreenDefaultsToSkipOnV11AndCleanPreCheckStop(t *testing.T) {
 	if scrRunning.Skip() != nil {
 		t.Fatal("Skip() must not advance while Filestore deploy is running")
 	}
-	scrRunning.comp.stop()
+	scrRunning.Stop()
+	if !deps.Setup.FilestoreCSIFailed {
+		t.Fatal("Stop() while Filestore deploy is running should mark FilestoreCSIFailed")
+	}
 
 	// Upgrade plan screen blocks non-release prebuilt tags on a v1.1+ tree and
 	// warns v1.0.x -> v1.1+ upgrades about migrating to CsiDriver + ExternalVolumeClass.

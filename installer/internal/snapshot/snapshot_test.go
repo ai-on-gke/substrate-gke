@@ -2462,14 +2462,18 @@ func TestFilestoreScriptChecksTheAPIBeforeChangingAnything(t *testing.T) {
 	}
 	last := -1
 	for _, want := range []string{
+		"trap 'exit 130' INT TERM",
 		"fetch -q --depth 1 " + FilestoreOverlayRepo + " " + FilestoreOverlayCommit,
 		"checkout -q FETCH_HEAD",
+		`grep -rq "csi-drivers" "${SUBSTRATE_ROOT}/cmd/kubectl-ate"`,
 		`go -C "${SUBSTRATE_ROOT}" build -o "${TMP_DIR}/bin/kubectl-ate" ./cmd/kubectl-ate`,
 		"kubectl ate get csi-drivers -o json",
 		"kubectl get crd csidriverconfigs.ate.dev",
 		"gcloud container clusters describe",
+		"\nchanged=true\n",
 		"GcpFilestoreCsiDriver=DISABLED",
 		FilestoreAddonOffLine,
+		"unset GCP_SERVICE_ACCOUNT VOLUMEPOOL_LOCATION VOLUMEPOOL_NAME STORAGECLASS_NAME EXTERNAL_VOLUME_CLASS",
 		"./deploy.sh --project-id",
 		"FILESTORE_GSA=substrate-filestore-csi@'acme'.iam.gserviceaccount.com",
 		"gcloud projects get-iam-policy",
@@ -2590,13 +2594,16 @@ exit 0
 // or IAM when prerequisites are not met (#132, #148, #175).
 func TestFilestoreAPICheckComparesTheOverlayWithTheCluster(t *testing.T) {
 	type fakeOpts struct {
-		apiVersion string
-		served     string
-		apiImage   string
-		apiVer     string
-		apiArgs    string
-		crdErr     string
-		ateMode    string // "", "v11", "unimplemented", "old_err", "old_help", "denied"
+		apiVersion   string
+		omitManifest bool
+		served       string
+		apiImage     string
+		apiVer       string
+		apiArgs      string
+		apiDeployErr string
+		crdErr       string
+		ateMode      string // "", "v11", "v11_existing", "unimplemented", "old_err", "old_cmd", "old_help", "denied"
+		withJQ       bool
 	}
 	runCase := func(t *testing.T, opts fakeOpts) (string, error) {
 		t.Helper()
@@ -2620,6 +2627,10 @@ if [ "$1" = "ate" ]; then
       echo 'unknown subcommand "csi-drivers"' >&2
       exit 1
       ;;
+    old_cmd)
+      echo 'unknown command "csi-drivers" for "kubectl-ate get"' >&2
+      exit 1
+      ;;
     old_help)
       echo 'Usage: kubectl ate get <resource>'
       exit 0
@@ -2632,6 +2643,10 @@ if [ "$1" = "ate" ]; then
   exit 1
 fi
 if [ "$1" = "-n" ] && [ "$3" = "get" ] && [ "$4" = "deployment" ]; then
+  if [ -n "$FAKE_API_DEPLOY_ERR" ]; then
+    printf '%s\n' "$FAKE_API_DEPLOY_ERR" >&2
+    exit 1
+  fi
   if [ -z "$FAKE_API_IMAGE" ] && [ -z "$FAKE_API_ARGS" ]; then
     exit 1
   fi
@@ -2680,16 +2695,23 @@ printf '%s' "$FAKE_SERVED"
 				t.Fatal(err)
 			}
 		}
+		if opts.withJQ {
+			if err := os.WriteFile(filepath.Join(bin, "jq"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
 		overlay := t.TempDir()
-		apiVersion := opts.apiVersion
-		if apiVersion == "" {
-			apiVersion = "ate.dev/v1"
+		if !opts.omitManifest {
+			apiVersion := opts.apiVersion
+			if apiVersion == "" {
+				apiVersion = "ate.dev/v1"
+			}
+			manifest := "# Substrate CSIDriverConfig (" + apiVersion + ").\napiVersion: " + apiVersion + "\nkind: CSIDriverConfig\n"
+			if err := os.WriteFile(filepath.Join(overlay, "csi_driver_config.yaml"), []byte(manifest), 0o644); err != nil {
+				t.Fatal(err)
+			}
 		}
-		manifest := "# Substrate CSIDriverConfig (" + apiVersion + ").\napiVersion: " + apiVersion + "\nkind: CSIDriverConfig\n"
-		if err := os.WriteFile(filepath.Join(overlay, "csi_driver_config.yaml"), []byte(manifest), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		// Keep /usr/bin:/bin so standard utilities (mktemp, sed, grep, cat) work
+		// Keep /usr/bin:/bin so standard utilities (mktemp, awk, grep, cat) work
 		// without picking up any real kubectl-ate from the host PATH.
 		cmd := exec.Command("bash", "-c", "set -euo pipefail\n"+filestoreAPICheck)
 		cmd.Dir = overlay
@@ -2699,6 +2721,7 @@ printf '%s' "$FAKE_SERVED"
 			"FAKE_API_IMAGE="+opts.apiImage,
 			"FAKE_API_VERSION="+opts.apiVer,
 			"FAKE_API_ARGS="+opts.apiArgs,
+			"FAKE_API_DEPLOY_ERR="+opts.apiDeployErr,
 			"FAKE_CRD_ERR="+opts.crdErr,
 			"FAKE_ATE_MODE="+opts.ateMode,
 		)
@@ -2706,23 +2729,28 @@ printf '%s' "$FAKE_SERVED"
 		return string(out), err
 	}
 
-	// Substrate v1.1+ with ExternalVolumes enabled passes (even with leftover CRD).
+	// Substrate v1.1+ with ExternalVolumes enabled passes (even with leftover CRD
+	// or existing csi-filestore when jq is on PATH).
 	for _, tc := range []struct {
 		name    string
+		ateMode string
 		apiArgs string
 		served  string
+		withJQ  bool
 	}{
-		{"--preview=ExternalVolumes", "--port=8080\n--preview=ExternalVolumes\n", ""},
-		{"--preview=ALL", "--preview=ALL\n", "v1 "},
-		{"--preview list", "--preview=ActorIPv6,ExternalVolumes\n", ""},
-		{"--preview separate arg", "--preview\nExternalVolumes\n", ""},
+		{"--preview=ExternalVolumes", "v11", "--port=8080\n--preview=ExternalVolumes\n", "", false},
+		{"--preview=ALL", "v11", "--preview=ALL\n", "v1 ", false},
+		{"--preview list", "v11", "--preview=ActorIPv6,ExternalVolumes\n", "", false},
+		{"--preview separate arg", "v11", "--preview\nExternalVolumes\n", "", false},
+		{"existing csi-filestore with jq", "v11_existing", "--preview=ExternalVolumes\n", "", true},
 	} {
 		t.Run("v1.1 passes/"+tc.name, func(t *testing.T) {
 			out, err := runCase(t, fakeOpts{
-				ateMode:  "v11",
+				ateMode:  tc.ateMode,
 				apiImage: "ghcr.io/agent-substrate/substrate/ateapi:v1.1.0-rc.1",
 				apiArgs:  tc.apiArgs,
 				served:   tc.served,
+				withJQ:   tc.withJQ,
 			})
 			if err != nil {
 				t.Fatalf("v1.1+ with %s failed: %v\n%s", tc.name, err, out)
@@ -2733,8 +2761,9 @@ printf '%s' "$FAKE_SERVED"
 		})
 	}
 
-	// Substrate v1.1+ without ExternalVolumes stops cleanly before mutating IAM/addon.
-	for _, apiArgs := range []string{"--port=8080\n--preview=\n", "--preview=ActorIPv6\n"} {
+	// Substrate v1.1+ without ExternalVolumes (including no --preview flag at all)
+	// stops cleanly before mutating IAM/addon.
+	for _, apiArgs := range []string{"--port=8080\n", "--port=8080\n--preview=\n", "--preview=ActorIPv6\n"} {
 		out, err := runCase(t, fakeOpts{
 			ateMode:  "v11",
 			apiImage: "ghcr.io/agent-substrate/substrate/ateapi:v1.1.0-rc.1",
@@ -2750,6 +2779,21 @@ printf '%s' "$FAKE_SERVED"
 		} {
 			if !strings.Contains(out, want) {
 				t.Errorf("missing ExternalVolumes output lacks %q:\n%s", want, out)
+			}
+		}
+	}
+
+	// Failing to inspect deployment/ate-api-server on v1.1+ must fail closed
+	// rather than silently assuming ExternalVolumes is enabled.
+	if out, err := runCase(t, fakeOpts{
+		ateMode:      "v11",
+		apiDeployErr: "Error from server (Forbidden): deployments.apps \"ate-api-server\" is forbidden",
+	}); err == nil {
+		t.Fatalf("v1.1+ failed deployment inspection passed:\n%s", out)
+	} else {
+		for _, want := range []string{"failed to inspect deployment/ate-api-server", "Forbidden", FilestoreNothingChangedLine} {
+			if !strings.Contains(out, want) {
+				t.Errorf("failed deployment inspection output lacks %q:\n%s", want, out)
 			}
 		}
 	}
@@ -2821,6 +2865,11 @@ exit 1
 			wantSub: "does not support 'csi-drivers'",
 		},
 		{
+			name:    "upgraded v1.1 with older Cobra unknown command error",
+			opts:    fakeOpts{served: "v1 ", apiImage: "ghcr.io/agent-substrate/substrate/ateapi:v1.1.0-rc.1", ateMode: "old_cmd"},
+			wantSub: "does not support 'csi-drivers'",
+		},
+		{
 			name:    "v10.0.0 with old help-printing kubectl-ate",
 			opts:    fakeOpts{served: "v1 ", apiImage: "ghcr.io/agent-substrate/substrate/ateapi:v10.0.0", ateMode: "old_help"},
 			wantSub: "cluster runs Substrate v10.0.0",
@@ -2889,6 +2938,9 @@ exit 1
 	if out, err := runCase(t, fakeOpts{apiVersion: "storage.k8s.io/v1", served: "v1 "}); err == nil || !strings.Contains(out, "could not read the CSIDriverConfig apiVersion") || !strings.Contains(out, FilestoreNothingChangedLine) {
 		t.Errorf("an overlay whose CSIDriverConfig is not on ate.dev: err=%v\n%s", err, out)
 	}
+	if out, err := runCase(t, fakeOpts{omitManifest: true, served: "v1 "}); err == nil || !strings.Contains(out, "could not read the CSIDriverConfig apiVersion") || !strings.Contains(out, FilestoreNothingChangedLine) {
+		t.Errorf("a missing csi_driver_config.yaml must still emit FilestoreNothingChangedLine: err=%v\n%s", err, out)
+	}
 }
 
 func TestExternalVolumesEnabled(t *testing.T) {
@@ -2898,7 +2950,10 @@ func TestExternalVolumesEnabled(t *testing.T) {
 	}{
 		{"", false},
 		{"ActorIPv6", false},
+		{"externalvolumes", false},
+		{"all", false},
 		{"ExternalVolumes", true},
+		{" ExternalVolumes ", true},
 		{"ActorIPv6, ExternalVolumes", true},
 		{"ALL", true},
 		{"ActorIPv6,ALL", true},
