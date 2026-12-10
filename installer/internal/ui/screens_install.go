@@ -566,6 +566,7 @@ type filestoreScreen struct {
 	cursor          int
 	comp            *execComp
 	nothingChanged  bool
+	pastPreCheck    bool
 	everChanged     bool
 	v11NeedsPreview bool
 }
@@ -590,8 +591,15 @@ func (s *filestoreScreen) logComp() *execComp { return s.comp }
 
 func (s *filestoreScreen) Stop() {
 	if s.comp != nil {
-		if s.comp.running() && (s.everChanged || !s.nothingChanged) {
-			s.deps.Setup.FilestoreCSIFailed = true
+		switch {
+		case s.comp.running():
+			if s.everChanged || s.pastPreCheck {
+				s.deps.Setup.FilestoreCSIFailed = true
+			}
+		case s.comp.failed != nil:
+			if s.everChanged || !s.nothingChanged {
+				s.deps.Setup.FilestoreCSIFailed = true
+			}
 		}
 		s.comp.stop()
 	}
@@ -635,6 +643,12 @@ func (s *filestoreScreen) Update(msg tea.Msg) tea.Cmd {
 				if strings.Contains(m.ev.Line, snapshot.FilestoreNothingChangedLine) {
 					s.nothingChanged = true
 				}
+				if strings.Contains(m.ev.Line, "Disabling managed") ||
+					strings.Contains(m.ev.Line, snapshot.FilestoreAddonOffLine) ||
+					strings.Contains(m.ev.Line, "Configuring Service Account") ||
+					strings.Contains(m.ev.Line, "Applying Substrate Filestore CSI Driver Overlay") {
+					s.pastPreCheck = true
+				}
 			} else if m.ev.Err != nil && !s.nothingChanged {
 				// Sticky across retries: once any attempt failed past the
 				// pre-check, a later pre-check stop must not hide earlier
@@ -656,6 +670,7 @@ func (s *filestoreScreen) Update(msg tea.Msg) tea.Cmd {
 			case "r":
 				if s.comp.failed != nil {
 					s.nothingChanged = false
+					s.pastPreCheck = false
 					return s.comp.restart()
 				}
 			case "s":
@@ -688,6 +703,7 @@ func (s *filestoreScreen) Update(msg tea.Msg) tea.Cmd {
 			return goNext
 		}
 		s.nothingChanged = false
+		s.pastPreCheck = false
 		s.deps.Setup.FilestoreCSIDeployed, s.deps.Setup.FilestoreCSIFailed = false, false
 		s.comp = newExecComp(s.deps.Runner, s.deps.Builder.DeployFilestoreCSI(s.deps.Setup), steps.FilestoreCSI(), s.deps.LogPath)
 		return s.comp.start()
@@ -708,7 +724,7 @@ func (s *filestoreScreen) View(w int) string {
 		// content width, or Bubble Tea's renderer cuts it at the edge.
 		b.WriteString(theme.Warning.Width(max(w-2, 20)).Render("GKE's managed Filestore CSI driver is on for this cluster. Installing turns it off first, so pods using Filestore volumes lose their driver until Substrate's is running.") + "\n")
 		skip = "[2] Skip — keep GKE's managed Filestore CSI driver"
-	} else if !s.v11NeedsPreview {
+	} else {
 		b.WriteString(theme.Subtle.Render("Note: This will disable the managed Filestore CSI driver if enabled.") + "\n")
 	}
 	if s.v11NeedsPreview {

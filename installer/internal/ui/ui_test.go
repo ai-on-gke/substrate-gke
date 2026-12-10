@@ -4568,8 +4568,8 @@ func TestFilestoreScreenDefaultsToSkipOnV11AndCleanPreCheckStop(t *testing.T) {
 	if scr.cursor != 1 {
 		t.Fatalf("cursor on v1.1 without ATE_PREVIEW = %d, want 1 (Skip)", scr.cursor)
 	}
-	if view := scr.View(100); !strings.Contains(view, "ATE_PREVIEW=ExternalVolumes") {
-		t.Errorf("Filestore view on v1.1 without ATE_PREVIEW missing ExternalVolumes warning:\n%s", view)
+	if view := scr.View(100); !strings.Contains(view, "ATE_PREVIEW=ExternalVolumes") || !strings.Contains(view, "This will disable the managed Filestore CSI driver if enabled.") {
+		t.Errorf("Filestore view on v1.1 without ATE_PREVIEW missing ExternalVolumes warning or managed-driver note:\n%s", view)
 	}
 
 	// With ATE_PREVIEW=ExternalVolumes, cursor defaults to Install (0) with no preview warning.
@@ -4642,20 +4642,42 @@ func TestFilestoreScreenDefaultsToSkipOnV11AndCleanPreCheckStop(t *testing.T) {
 		t.Fatal("skip after prior successful deploy + rerun pre-check stop lost FilestoreCSIFailed")
 	}
 
-	// /skip (via Skip()) must not skip while the deploy command is still running,
-	// and leaving via /back (Stop()) while running marks FilestoreCSIFailed so
-	// cleanup keeps mentioning the Filestore service account.
+	// /skip (via Skip()) must not skip while the deploy command is still running.
+	// Leaving via /back (Stop()) during the read-only phase (before pre-check
+	// passes) must NOT mark FilestoreCSIFailed; leaving once past pre-check
+	// (or after a failure past pre-check without pressing s) MUST mark it.
 	deps.Setup.FilestoreCSIDeployed = false
 	deps.Setup.FilestoreCSIFailed = false
+	scrReadOnly := newFilestoreScreen(deps)
+	scrReadOnly.Update(key("1"))
+	scrReadOnly.Update(key("enter"))
+	scrReadOnly.Update(execEvMsg{owner: scrReadOnly.comp, ev: execx.Event{Line: "Fetching Filestore CSI driver overlay (b6aaee9)..."}})
+	if scrReadOnly.Skip() != nil {
+		t.Fatal("Skip() must not advance while Filestore deploy is running")
+	}
+	scrReadOnly.Stop()
+	if deps.Setup.FilestoreCSIFailed {
+		t.Fatal("Stop() during read-only fetch/pre-check should not mark FilestoreCSIFailed")
+	}
+
 	scrRunning := newFilestoreScreen(deps)
 	scrRunning.Update(key("1"))
 	scrRunning.Update(key("enter"))
-	if scrRunning.Skip() != nil {
-		t.Fatal("Skip() must not advance while Filestore deploy is running")
-	}
+	scrRunning.Update(execEvMsg{owner: scrRunning.comp, ev: execx.Event{Line: snapshot.FilestoreAddonOffLine}})
 	scrRunning.Stop()
 	if !deps.Setup.FilestoreCSIFailed {
-		t.Fatal("Stop() while Filestore deploy is running should mark FilestoreCSIFailed")
+		t.Fatal("Stop() while Filestore deploy is running past pre-check should mark FilestoreCSIFailed")
+	}
+
+	deps.Setup.FilestoreCSIDeployed = false
+	deps.Setup.FilestoreCSIFailed = false
+	scrFailedLeave := newFilestoreScreen(deps)
+	scrFailedLeave.Update(key("1"))
+	scrFailedLeave.Update(key("enter"))
+	scrFailedLeave.Update(execEvMsg{owner: scrFailedLeave.comp, ev: execx.Event{Done: true, Err: errors.New("deploy.sh failed")}})
+	scrFailedLeave.Stop()
+	if !deps.Setup.FilestoreCSIFailed {
+		t.Fatal("Stop() after mid-deploy failure without pressing s should mark FilestoreCSIFailed")
 	}
 
 	// Upgrade plan screen blocks non-release prebuilt tags on a v1.1+ tree and

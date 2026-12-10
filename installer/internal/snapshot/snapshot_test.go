@@ -2648,6 +2648,7 @@ if [ "$1" = "-n" ] && [ "$3" = "get" ] && [ "$4" = "deployment" ]; then
     exit 1
   fi
   if [ -z "$FAKE_API_IMAGE" ] && [ -z "$FAKE_API_ARGS" ]; then
+    echo 'Error from server (NotFound): deployments.apps "ate-api-server" not found' >&2
     exit 1
   fi
   case "$*" in
@@ -2798,11 +2799,18 @@ printf '%s' "$FAKE_SERVED"
 		}
 	}
 
-	// Unexpected CsiDriver API probe failure (e.g. PermissionDenied) surfaces error cleanly.
-	if out, err := runCase(t, fakeOpts{ateMode: "denied"}); err == nil {
+	// Unexpected CsiDriver API probe failure (e.g. PermissionDenied) when
+	// ate-api-server exists surfaces the real error cleanly; when ate-api-server
+	// is NotFound (control plane not installed), prints the control-plane message.
+	if out, err := runCase(t, fakeOpts{ateMode: "denied", apiImage: "ghcr.io/agent-substrate/substrate/ateapi:v1.1.0-rc.1"}); err == nil {
 		t.Fatalf("PermissionDenied probe passed:\n%s", out)
 	} else if !strings.Contains(out, "PermissionDenied") || !strings.Contains(out, FilestoreNothingChangedLine) {
 		t.Errorf("unexpected probe failure output:\n%s", out)
+	}
+	if out, err := runCase(t, fakeOpts{ateMode: "denied"}); err == nil {
+		t.Fatalf("probe failure without control plane passed:\n%s", out)
+	} else if !strings.Contains(out, "Substrate's control plane has to be on") || !strings.Contains(out, FilestoreNothingChangedLine) {
+		t.Errorf("probe failure without control plane output:\n%s", out)
 	}
 
 	// Existing csi-filestore on v1.1+ without jq on PATH stops cleanly before mutating IAM/addon.

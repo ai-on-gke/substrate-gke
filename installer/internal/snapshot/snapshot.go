@@ -1539,6 +1539,17 @@ if command -v kubectl-ate >/dev/null 2>&1; then
   elif [[ "${probe_err}" == *"code = Unimplemented"* ]]; then
     has_ate_api=false
   else
+    api_check_err=$(mktemp "${TMP_DIR:-/tmp}/filestore-apicheck.XXXXXX")
+    api_check_rc=0
+    kubectl -n ate-system get deployment ate-api-server >/dev/null 2>"${api_check_err}" || api_check_rc=$?
+    if [[ "${api_check_rc}" -ne 0 ]] && grep -qE '\(NotFound\)|deployments\.apps "ate-api-server" not found' "${api_check_err}"; then
+      rm -f "${api_check_err}"
+      echo "error: the cluster has neither the Substrate v1.1+ CsiDriver API nor the csidriverconfigs.ate.dev CRD; Substrate's control plane has to be on before its Filestore driver" >&2
+      emitted_nothing_changed=true
+      echo "` + FilestoreNothingChangedLine + `" >&2
+      exit 1
+    fi
+    rm -f "${api_check_err}"
     echo "error: failed to probe Substrate CsiDriver API via 'kubectl ate get csi-drivers -o json':" >&2
     printf '%s\n' "${probe_err}" >&2
     emitted_nothing_changed=true
