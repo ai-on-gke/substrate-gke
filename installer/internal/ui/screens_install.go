@@ -562,22 +562,23 @@ func (s *sandboxScreen) View(w int) string {
 // ─── Install Filestore CSI driver ──────────────────────────────────────────
 
 type filestoreScreen struct {
-	deps           *Deps
-	cursor         int
-	comp           *execComp
-	nothingChanged bool
-	everChanged    bool
-	v11Unsupported bool
+	deps            *Deps
+	cursor          int
+	comp            *execComp
+	nothingChanged  bool
+	everChanged     bool
+	v11NeedsPreview bool
 }
 
 func newFilestoreScreen(deps *Deps) *filestoreScreen {
 	scr := &filestoreScreen{
-		deps:           deps,
-		everChanged:    deps.Setup.FilestoreCSIDeployed || deps.Setup.FilestoreCSIFailed,
-		v11Unsupported: snapshot.TargetIsV11OrLater(deps.Builder, deps.Setup),
+		deps:            deps,
+		everChanged:     deps.Setup.FilestoreCSIDeployed || deps.Setup.FilestoreCSIFailed,
+		v11NeedsPreview: snapshot.TargetIsV11OrLater(deps.Builder, deps.Setup) && !snapshot.ExternalVolumesEnabled(),
 	}
-	if scr.v11Unsupported {
-		// Default to Skip while the v1.1+ CsiDriver overlay is tracked in #175.
+	if scr.v11NeedsPreview {
+		// Default to Skip when ExternalVolumes is not enabled in ATE_PREVIEW,
+		// so a standard GA install does not walk into a guaranteed pre-check stop.
 		scr.cursor = 1
 	}
 	return scr
@@ -698,11 +699,11 @@ func (s *filestoreScreen) View(w int) string {
 		// content width, or Bubble Tea's renderer cuts it at the edge.
 		b.WriteString(theme.Warning.Width(max(w-2, 20)).Render("GKE's managed Filestore CSI driver is on for this cluster. Installing turns it off first, so pods using Filestore volumes lose their driver until Substrate's is running.") + "\n")
 		skip = "[2] Skip — keep GKE's managed Filestore CSI driver"
-	} else if !s.v11Unsupported {
+	} else if !s.v11NeedsPreview {
 		b.WriteString(theme.Subtle.Render("Note: This will disable the managed Filestore CSI driver if enabled.") + "\n")
 	}
-	if s.v11Unsupported {
-		b.WriteString(theme.Warning.Width(max(w-2, 20)).Render("Substrate v1.1+ removed CSIDriverConfig in favor of CsiDriver, so this step is not yet supported on Substrate v1.1+ (tracked in #175). Skip is selected by default.") + "\n")
+	if s.v11NeedsPreview {
+		b.WriteString(theme.Warning.Width(max(w-2, 20)).Render("Substrate v1.1+ requires the ExternalVolumes preview gate on ate-api-server (export ATE_PREVIEW=ExternalVolumes before starting the installer; preview gates opt out of rollback guarantees). Skip is selected by default; choose Install if this cluster already has ExternalVolumes enabled.") + "\n")
 	}
 	b.WriteString("\n")
 

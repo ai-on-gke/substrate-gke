@@ -528,7 +528,7 @@ func (b *Builder) FilestoreUpgradeWarning(st *state.Setup) string {
 	if parsed, v11 := versionIsV11OrLater(st.InstalledVersion); parsed && v11 {
 		return ""
 	}
-	return "Warning: if this cluster uses the v1.0.x Substrate Filestore CSI overlay, Substrate v1.1+ ignores leftover CSIDriverConfig objects and Filestore volumes will stop working until the v1.1 CsiDriver overlay lands (#175)."
+	return "Warning: if this cluster uses the v1.0.x Substrate Filestore CSI overlay, delete actors mounting external volumes before upgrading (v1.1 replaced CSIDriverConfig with CsiDriver + ExternalVolumeClass behind --preview=ExternalVolumes); after upgrading, re-run the Filestore overlay (deploy.sh) to register CsiDriver and recreate ActorTemplates with ExternalVolumeClass."
 }
 
 // UpgradeNotes are what the hand-over line does not cover: a new shell, the

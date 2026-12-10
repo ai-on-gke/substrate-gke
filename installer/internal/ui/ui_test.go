@@ -4554,6 +4554,7 @@ func TestFilestoreSkippedAfterAFailureIsReportedAsFailed(t *testing.T) {
 // FilestoreNothingChangedLine is recorded as a clean skip rather than a
 // partial-apply failure.
 func TestFilestoreScreenDefaultsToSkipOnV11AndCleanPreCheckStop(t *testing.T) {
+	t.Setenv("ATE_PREVIEW", "")
 	deps := &Deps{
 		Setup:   state.NewSetup(),
 		Runner:  execx.DryRun{Delay: time.Millisecond},
@@ -4565,11 +4566,23 @@ func TestFilestoreScreenDefaultsToSkipOnV11AndCleanPreCheckStop(t *testing.T) {
 
 	scr := newFilestoreScreen(deps)
 	if scr.cursor != 1 {
-		t.Fatalf("cursor on v1.1 pin = %d, want 1 (Skip)", scr.cursor)
+		t.Fatalf("cursor on v1.1 without ATE_PREVIEW = %d, want 1 (Skip)", scr.cursor)
 	}
-	if view := scr.View(100); !strings.Contains(view, "#175") {
-		t.Errorf("Filestore view on v1.1 pin missing #175 warning:\n%s", view)
+	if view := scr.View(100); !strings.Contains(view, "ATE_PREVIEW=ExternalVolumes") {
+		t.Errorf("Filestore view on v1.1 without ATE_PREVIEW missing ExternalVolumes warning:\n%s", view)
 	}
+
+	// With ATE_PREVIEW=ExternalVolumes, cursor defaults to Install (0) with no preview warning.
+	t.Run("ExternalVolumes enabled defaults to Install", func(t *testing.T) {
+		t.Setenv("ATE_PREVIEW", "ExternalVolumes")
+		scrEnabled := newFilestoreScreen(deps)
+		if scrEnabled.cursor != 0 {
+			t.Fatalf("cursor on v1.1 with ATE_PREVIEW=ExternalVolumes = %d, want 0 (Install)", scrEnabled.cursor)
+		}
+		if view := scrEnabled.View(100); strings.Contains(view, "ATE_PREVIEW=ExternalVolumes") {
+			t.Errorf("Filestore view with ATE_PREVIEW=ExternalVolumes should not show preview warning:\n%s", view)
+		}
+	})
 
 	// Simulate choosing [1] Install and hitting a clean pre-check stop.
 	scr.Update(key("1"))
@@ -4583,13 +4596,13 @@ func TestFilestoreScreenDefaultsToSkipOnV11AndCleanPreCheckStop(t *testing.T) {
 		t.Errorf("skip after clean pre-check stop: failed=%v deployed=%v, want both false", deps.Setup.FilestoreCSIFailed, deps.Setup.FilestoreCSIDeployed)
 	}
 
-	// On an existing cluster with the managed addon on, both the #175 warning
-	// and the managed-addon warning / skip label must be shown.
+	// On an existing cluster with the managed addon on, both the ExternalVolumes
+	// warning and the managed-addon warning / skip label must be shown.
 	deps.Setup.ClusterIsNew = false
 	deps.Setup.ClusterFilestoreAddon = true
 	scrAddon := newFilestoreScreen(deps)
 	viewAddon := scrAddon.View(100)
-	for _, want := range []string{"#175", "managed Filestore CSI driver is on", "keep GKE's managed Filestore CSI driver"} {
+	for _, want := range []string{"ExternalVolumes", "managed Filestore CSI driver is on", "keep GKE's managed Filestore CSI driver"} {
 		if !strings.Contains(viewAddon, want) {
 			t.Errorf("Filestore view on v1.1 + managed addon missing %q:\n%s", want, viewAddon)
 		}
@@ -4641,7 +4654,7 @@ func TestFilestoreScreenDefaultsToSkipOnV11AndCleanPreCheckStop(t *testing.T) {
 	scrRunning.comp.stop()
 
 	// Upgrade plan screen blocks non-release prebuilt tags on a v1.1+ tree and
-	// warns v1.0.x -> v1.1+ upgrades about the removed CSIDriverConfig CRD.
+	// warns v1.0.x -> v1.1+ upgrades about migrating to CsiDriver + ExternalVolumeClass.
 	upDeps := &Deps{
 		Setup:      state.NewSetup(),
 		Runner:     execx.DryRun{Delay: time.Millisecond},
@@ -4663,8 +4676,8 @@ func TestFilestoreScreenDefaultsToSkipOnV11AndCleanPreCheckStop(t *testing.T) {
 		t.Fatalf("unexpected block for v1.0.0 -> %s: %s", snapshot.ReleaseVersion, okPlan.blocked)
 	}
 	okPlan.Update(execEvMsg{owner: okPlan.fetch, ev: execx.Event{Done: true}})
-	if view := okPlan.View(120); !strings.Contains(view, "CSIDriverConfig") || !strings.Contains(view, "#175") {
-		t.Errorf("upgrade plan view for v1.0.0 -> v1.1+ missing Filestore warning:\n%s", view)
+	if view := okPlan.View(120); !strings.Contains(view, "ExternalVolumeClass") || !strings.Contains(view, "ExternalVolumes") {
+		t.Errorf("upgrade plan view for v1.0.0 -> v1.1+ missing Filestore upgrade guidance:\n%s", view)
 	}
 }
 

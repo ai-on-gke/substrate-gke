@@ -125,10 +125,10 @@ func Deploy(prebuilt bool) []ChecklistItem {
 func FilestoreCSI() []ChecklistItem {
 	return []ChecklistItem{
 		{"Fetch Filestore CSI driver overlay repository", containsAny("Cloning into", "Fetching")},
-		{"Check the cluster serves the overlay's CSIDriverConfig API", contains(snapshot.FilestoreAPICheckLine)},
+		{"Check the cluster serves a compatible Substrate CSI API", contains(snapshot.FilestoreAPICheckLine)},
 		{"Disable managed Filestore CSI driver addon (if enabled)", containsAny("Disabling managed", "GcpFilestoreCsiDriver=DISABLED", "Updating [", snapshot.FilestoreAddonOffLine)},
 		{"Configure Service Account & IAM Bindings", contains("Configuring Service Account")},
-		{"Apply Kustomize overlay", contains("Applying Substrate Filestore CSI Driver Overlay")},
+		{"Apply Kustomize overlay and register CSI driver", containsAny("Applying Substrate Filestore CSI Driver Overlay", "Registering Substrate CsiDriver", "Applying Substrate CSIDriverConfig")},
 		{"Check the service account holds roles/file.editor", contains(snapshot.FilestoreGrantCheckLine)},
 	}
 }
