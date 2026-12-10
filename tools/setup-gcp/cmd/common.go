@@ -47,6 +47,13 @@ type Config struct {
 	ClusterLocation string
 	ClusterVersion  string
 	ReleaseChannel  string
+	// AllowNodeAutoUpgrade opts out of blocking automatic node upgrades on a
+	// newly created cluster (#174). By default, setup-gcp adds a
+	// NO_MINOR_OR_NODE_UPGRADES / UNTIL_END_OF_SUPPORT maintenance exclusion
+	// on release-channel clusters (or sets management.autoUpgrade=false on
+	// --release-channel=none) so GKE auto-upgrades do not drain worker nodes
+	// and crash awake actors.
+	AllowNodeAutoUpgrade bool
 
 	Network           string
 	Subnetwork        string

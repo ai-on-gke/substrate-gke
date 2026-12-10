@@ -16,12 +16,16 @@ package cmd
 
 import (
 	"maps"
+	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"cloud.google.com/go/container/apiv1/containerpb"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 func TestBuildCreateClusterRequest_FilestoreDisabled(t *testing.T) {
@@ -989,5 +993,344 @@ func TestKubernetesMinor(t *testing.T) {
 				t.Errorf("kubernetesMinor(%q) = %d, %v; want %d, %v", tt.version, got, ok, tt.want, tt.wantOK)
 			}
 		})
+	}
+}
+
+func TestBuildCreateClusterRequest_NodeAutoUpgrade(t *testing.T) {
+	fixedNow := time.Date(2026, 12, 9, 18, 0, 0, 500_000_000, time.UTC)
+	prevNow := nowUTC
+	nowUTC = func() time.Time { return fixedNow }
+	t.Cleanup(func() { nowUTC = prevNow })
+
+	for _, tc := range []struct {
+		name            string
+		channel         string
+		allowAuto       bool
+		wantExclusion   bool
+		wantPoolDisable bool
+	}{
+		{"default channel blocks via maintenance exclusion", "", false, true, false},
+		{"rapid channel blocks via maintenance exclusion", "rapid", false, true, false},
+		{"uppercase RAPID channel blocks via maintenance exclusion", "RAPID", false, true, false},
+		{"regular channel blocks via maintenance exclusion", "regular", false, true, false},
+		{"stable channel blocks via maintenance exclusion", "stable", false, true, false},
+		{"no channel disables pool auto-upgrade directly", "none", false, false, true},
+		{"mixed-case None channel disables pool auto-upgrade directly", "None", false, false, true},
+		{"opt out on rapid channel leaves defaults", "rapid", true, false, false},
+		{"opt out on no channel leaves defaults", "none", true, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &Config{
+				ProjectID:              "test-project",
+				ClusterName:            "test-cluster",
+				ClusterLocation:        "us-west1-c",
+				MachineType:            "c3-standard-4",
+				ReleaseChannel:         tc.channel,
+				AllowNodeAutoUpgrade:   tc.allowAuto,
+				SeparateSystemNodes:    true,
+				SystemInfraMachineType: "e2-standard-4",
+				PostgresMachineType:    "e2-standard-4",
+			}
+			req := buildCreateClusterRequest("projects/test-project/locations/us-west1-c", cfg)
+			exclusions := req.GetCluster().GetMaintenancePolicy().GetWindow().GetMaintenanceExclusions()
+			if tc.wantExclusion {
+				w, ok := exclusions[noNodeUpgradesExclusionName]
+				if !ok {
+					t.Fatalf("missing maintenance exclusion %q: %+v", noNodeUpgradesExclusionName, exclusions)
+				}
+				wantStart := fixedNow.Truncate(time.Second)
+				if got := w.GetStartTime().AsTime(); !got.Equal(wantStart) {
+					t.Errorf("exclusion startTime = %v, want %v", got, wantStart)
+				}
+				if w.GetEndTime() != nil {
+					t.Errorf("exclusion endTime = %v, want nil (computed by GKE for UNTIL_END_OF_SUPPORT)", w.GetEndTime())
+				}
+				opts := w.GetMaintenanceExclusionOptions()
+				if opts.GetScope() != containerpb.MaintenanceExclusionOptions_NO_MINOR_OR_NODE_UPGRADES {
+					t.Errorf("exclusion scope = %v, want NO_MINOR_OR_NODE_UPGRADES", opts.GetScope())
+				}
+				if opts.GetEndTimeBehavior() != containerpb.MaintenanceExclusionOptions_UNTIL_END_OF_SUPPORT {
+					t.Errorf("exclusion endTimeBehavior = %v, want UNTIL_END_OF_SUPPORT", opts.GetEndTimeBehavior())
+				}
+			} else if len(exclusions) != 0 {
+				t.Errorf("unexpected maintenance exclusions: %+v", exclusions)
+			}
+
+			for _, pool := range req.GetCluster().GetNodePools() {
+				mgmt := pool.GetManagement()
+				if tc.wantPoolDisable {
+					if mgmt == nil || mgmt.GetAutoUpgrade() || !mgmt.GetAutoRepair() {
+						t.Errorf("pool %q management = %+v, want {AutoUpgrade:false, AutoRepair:true}", pool.GetName(), mgmt)
+					}
+				} else if mgmt != nil {
+					t.Errorf("pool %q management = %+v, want nil", pool.GetName(), mgmt)
+				}
+			}
+		})
+	}
+}
+
+func TestPoolsAllowingAutoUpgrade(t *testing.T) {
+	fixedNow := time.Date(2026, 12, 9, 18, 0, 0, 0, time.UTC)
+	prevNow := nowUTC
+	nowUTC = func() time.Time { return fixedNow }
+	t.Cleanup(func() { nowUTC = prevNow })
+
+	workerDefault := &containerpb.NodePool{Name: "substrate-node-pool"}
+	workerExtra := &containerpb.NodePool{
+		Name:       "gpu-workers",
+		Management: &containerpb.NodeManagement{AutoUpgrade: true, AutoRepair: true},
+	}
+	workerDisabled := &containerpb.NodePool{
+		Name:       "substrate-node-pool",
+		Management: &containerpb.NodeManagement{AutoUpgrade: false, AutoRepair: true},
+	}
+	sysEnabled := &containerpb.NodePool{
+		Name:       systemInfraPoolName,
+		Management: &containerpb.NodeManagement{AutoUpgrade: true, AutoRepair: true},
+	}
+	sysByLabel := &containerpb.NodePool{
+		Name: "custom-infra-pool",
+		Config: &containerpb.NodeConfig{
+			Labels: map[string]string{workloadTypeLabel: systemInfraWorkloadType},
+		},
+		Management: &containerpb.NodeManagement{AutoUpgrade: true, AutoRepair: true},
+	}
+
+	for _, tc := range []struct {
+		name    string
+		cluster *containerpb.Cluster
+		want    []string
+	}{
+		{
+			name: "active UNTIL_END_OF_SUPPORT exclusion (nil EndTime)",
+			cluster: &containerpb.Cluster{
+				NodePools: []*containerpb.NodePool{workerDefault},
+				MaintenancePolicy: &containerpb.MaintenancePolicy{
+					Window: &containerpb.MaintenanceWindow{
+						MaintenanceExclusions: map[string]*containerpb.TimeWindow{
+							noNodeUpgradesExclusionName: {
+								StartTime: timestamppb.New(fixedNow),
+								Options: &containerpb.TimeWindow_MaintenanceExclusionOptions{
+									MaintenanceExclusionOptions: &containerpb.MaintenanceExclusionOptions{
+										Scope:           containerpb.MaintenanceExclusionOptions_NO_MINOR_OR_NODE_UPGRADES,
+										EndTimeBehavior: containerpb.MaintenanceExclusionOptions_UNTIL_END_OF_SUPPORT,
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		{
+			name: "active UNTIL_END_OF_SUPPORT exclusion with GKE-populated future EndTime",
+			cluster: &containerpb.Cluster{
+				NodePools: []*containerpb.NodePool{workerDefault},
+				MaintenancePolicy: &containerpb.MaintenancePolicy{
+					Window: &containerpb.MaintenanceWindow{
+						MaintenanceExclusions: map[string]*containerpb.TimeWindow{
+							noNodeUpgradesExclusionName: {
+								StartTime: timestamppb.New(fixedNow.Add(-time.Hour)),
+								EndTime:   timestamppb.New(fixedNow.Add(24 * time.Hour)),
+								Options: &containerpb.TimeWindow_MaintenanceExclusionOptions{
+									MaintenanceExclusionOptions: &containerpb.MaintenanceExclusionOptions{
+										Scope:           containerpb.MaintenanceExclusionOptions_NO_MINOR_OR_NODE_UPGRADES,
+										EndTimeBehavior: containerpb.MaintenanceExclusionOptions_UNTIL_END_OF_SUPPORT,
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		{
+			name: "expired UNTIL_END_OF_SUPPORT exclusion (past EndTime)",
+			cluster: &containerpb.Cluster{
+				NodePools: []*containerpb.NodePool{workerDefault},
+				MaintenancePolicy: &containerpb.MaintenancePolicy{
+					Window: &containerpb.MaintenanceWindow{
+						MaintenanceExclusions: map[string]*containerpb.TimeWindow{
+							noNodeUpgradesExclusionName: {
+								StartTime: timestamppb.New(fixedNow.Add(-48 * time.Hour)),
+								EndTime:   timestamppb.New(fixedNow.Add(-time.Hour)),
+								Options: &containerpb.TimeWindow_MaintenanceExclusionOptions{
+									MaintenanceExclusionOptions: &containerpb.MaintenanceExclusionOptions{
+										Scope:           containerpb.MaintenanceExclusionOptions_NO_MINOR_OR_NODE_UPGRADES,
+										EndTimeBehavior: containerpb.MaintenanceExclusionOptions_UNTIL_END_OF_SUPPORT,
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+			want: []string{"substrate-node-pool"},
+		},
+		{
+			name: "active UNTIL_END_OF_SUPPORT exclusion within clock skew tolerance",
+			cluster: &containerpb.Cluster{
+				NodePools: []*containerpb.NodePool{workerDefault},
+				MaintenancePolicy: &containerpb.MaintenancePolicy{
+					Window: &containerpb.MaintenanceWindow{
+						MaintenanceExclusions: map[string]*containerpb.TimeWindow{
+							noNodeUpgradesExclusionName: {
+								StartTime: timestamppb.New(fixedNow.Add(3 * time.Minute)),
+								EndTime:   timestamppb.New(fixedNow.Add(24 * time.Hour)),
+								Options: &containerpb.TimeWindow_MaintenanceExclusionOptions{
+									MaintenanceExclusionOptions: &containerpb.MaintenanceExclusionOptions{
+										Scope:           containerpb.MaintenanceExclusionOptions_NO_MINOR_OR_NODE_UPGRADES,
+										EndTimeBehavior: containerpb.MaintenanceExclusionOptions_UNTIL_END_OF_SUPPORT,
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		{
+			name: "scheduled future exclusion does not block upgrades today",
+			cluster: &containerpb.Cluster{
+				NodePools: []*containerpb.NodePool{workerDefault},
+				MaintenancePolicy: &containerpb.MaintenancePolicy{
+					Window: &containerpb.MaintenanceWindow{
+						MaintenanceExclusions: map[string]*containerpb.TimeWindow{
+							"future-freeze": {
+								StartTime: timestamppb.New(fixedNow.Add(time.Hour)),
+								EndTime:   timestamppb.New(fixedNow.Add(24 * time.Hour)),
+								Options: &containerpb.TimeWindow_MaintenanceExclusionOptions{
+									MaintenanceExclusionOptions: &containerpb.MaintenanceExclusionOptions{
+										Scope:           containerpb.MaintenanceExclusionOptions_NO_MINOR_OR_NODE_UPGRADES,
+										EndTimeBehavior: containerpb.MaintenanceExclusionOptions_UNTIL_END_OF_SUPPORT,
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+			want: []string{"substrate-node-pool"},
+		},
+		{
+			name: "temporary fixed-end NO_UPGRADES exclusion still warns (auto-upgrades resume when it lapses)",
+			cluster: &containerpb.Cluster{
+				NodePools: []*containerpb.NodePool{workerDefault},
+				MaintenancePolicy: &containerpb.MaintenancePolicy{
+					Window: &containerpb.MaintenanceWindow{
+						MaintenanceExclusions: map[string]*containerpb.TimeWindow{
+							"freeze": {
+								StartTime: timestamppb.New(fixedNow),
+								EndTime:   timestamppb.New(fixedNow.Add(24 * time.Hour)),
+								Options: &containerpb.TimeWindow_MaintenanceExclusionOptions{
+									MaintenanceExclusionOptions: &containerpb.MaintenanceExclusionOptions{
+										Scope: containerpb.MaintenanceExclusionOptions_NO_UPGRADES,
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+			want: []string{"substrate-node-pool"},
+		},
+		{
+			name: "expired exclusion",
+			cluster: &containerpb.Cluster{
+				NodePools: []*containerpb.NodePool{workerDefault},
+				MaintenancePolicy: &containerpb.MaintenancePolicy{
+					Window: &containerpb.MaintenanceWindow{
+						MaintenanceExclusions: map[string]*containerpb.TimeWindow{
+							"old": {
+								StartTime: timestamppb.New(fixedNow.Add(-48 * time.Hour)),
+								EndTime:   timestamppb.New(fixedNow.Add(-time.Hour)),
+								Options: &containerpb.TimeWindow_MaintenanceExclusionOptions{
+									MaintenanceExclusionOptions: &containerpb.MaintenanceExclusionOptions{
+										Scope: containerpb.MaintenanceExclusionOptions_NO_MINOR_OR_NODE_UPGRADES,
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+			want: []string{"substrate-node-pool"},
+		},
+		{
+			name: "NO_MINOR_UPGRADES does not block node patch upgrades",
+			cluster: &containerpb.Cluster{
+				NodePools: []*containerpb.NodePool{workerDefault},
+				MaintenancePolicy: &containerpb.MaintenancePolicy{
+					Window: &containerpb.MaintenanceWindow{
+						MaintenanceExclusions: map[string]*containerpb.TimeWindow{
+							"minor-only": {
+								StartTime: timestamppb.New(fixedNow),
+								Options: &containerpb.TimeWindow_MaintenanceExclusionOptions{
+									MaintenanceExclusionOptions: &containerpb.MaintenanceExclusionOptions{
+										Scope:           containerpb.MaintenanceExclusionOptions_NO_MINOR_UPGRADES,
+										EndTimeBehavior: containerpb.MaintenanceExclusionOptions_UNTIL_END_OF_SUPPORT,
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+			want: []string{"substrate-node-pool"},
+		},
+		{
+			name: "all pools auto-upgrade disabled",
+			cluster: &containerpb.Cluster{
+				NodePools: []*containerpb.NodePool{
+					workerDisabled,
+					{
+						Name:       systemInfraPoolName,
+						Management: &containerpb.NodeManagement{AutoUpgrade: false, AutoRepair: true},
+					},
+				},
+			},
+		},
+		{
+			name:    "cluster with no node pools",
+			cluster: &containerpb.Cluster{},
+		},
+		{
+			name: "system pools with auto-upgrade on are reported too",
+			cluster: &containerpb.Cluster{
+				NodePools: []*containerpb.NodePool{workerDisabled, sysEnabled, sysByLabel},
+			},
+			want: []string{systemInfraPoolName, "custom-infra-pool"},
+		},
+		{
+			name: "multiple pools with auto-upgrade on",
+			cluster: &containerpb.Cluster{
+				NodePools: []*containerpb.NodePool{workerDefault, workerExtra, sysEnabled},
+			},
+			want: []string{"substrate-node-pool", "gpu-workers", systemInfraPoolName},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := poolsAllowingAutoUpgrade(tc.cluster); !slices.Equal(got, tc.want) {
+				t.Errorf("poolsAllowingAutoUpgrade() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestAllowNodeAutoUpgradeFlagDefaults(t *testing.T) {
+	if _, set := os.LookupEnv("ALLOW_NODE_AUTO_UPGRADE"); set {
+		t.Skip("ALLOW_NODE_AUTO_UPGRADE is set in the environment; flag defaults depend on it")
+	}
+	for _, cmd := range []struct {
+		name string
+		flag string
+	}{
+		{"create cluster", clusterCmd.Flags().Lookup("allow-node-auto-upgrade").DefValue},
+		{"bootstrap", bootstrapCmd.Flags().Lookup("allow-node-auto-upgrade").DefValue},
+	} {
+		if cmd.flag != "false" {
+			t.Errorf("%s --allow-node-auto-upgrade default = %q, want %q", cmd.name, cmd.flag, "false")
+		}
 	}
 }

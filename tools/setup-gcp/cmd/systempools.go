@@ -115,7 +115,11 @@ func systemNodePools(cfg *Config) []*containerpb.NodePool {
 			}},
 		}
 		hardenNodeConfig(cfg, nc)
-		pools = append(pools, &containerpb.NodePool{Name: p.name, InitialNodeCount: 1, Config: nc})
+		pool := &containerpb.NodePool{Name: p.name, InitialNodeCount: 1, Config: nc}
+		if disablesNodePoolAutoUpgrade(cfg) {
+			pool.Management = noAutoUpgradeManagement()
+		}
+		pools = append(pools, pool)
 	}
 	return pools
 }
@@ -192,7 +196,9 @@ func missingSystemPools(cluster *containerpb.Cluster, cfg *Config) []systemPool 
 // systemPoolCommand is the command that adds p to an existing cluster with
 // the settings a new cluster gets. On a regional cluster it pins the pool to
 // zone (ZONE when unknown), so --num-nodes=1 is one node, not one per zone.
-func systemPoolCommand(cfg *Config, p systemPool, zone string) string {
+// When disableAutoUpgrade is true (a no-channel cluster without
+// --allow-node-auto-upgrade), it also disables node auto-upgrade.
+func systemPoolCommand(cfg *Config, p systemPool, zone string, disableAutoUpgrade bool) string {
 	args := []string{
 		"gcloud container node-pools create " + p.name,
 		"--cluster=" + cfg.ClusterName,
@@ -206,6 +212,9 @@ func systemPoolCommand(cfg *Config, p systemPool, zone string) string {
 		"--scopes=https://www.googleapis.com/auth/cloud-platform",
 		"--shielded-secure-boot",
 		"--shielded-integrity-monitoring",
+	}
+	if disableAutoUpgrade {
+		args = append(args, "--no-enable-autoupgrade")
 	}
 	if regional(cfg) {
 		if zone == "" {
@@ -224,9 +233,10 @@ func warnMissingSystemPools(cfg *Config, cluster *containerpb.Cluster) {
 	if !cfg.SeparateSystemNodes {
 		return
 	}
+	disableAutoUpgrade := !cfg.AllowNodeAutoUpgrade && clusterHasNoReleaseChannel(cluster)
 	for _, p := range missingSystemPools(cluster, cfg) {
 		slog.Warn("Cluster has no "+p.name+" node pool, so Substrate's system components will share the worker nodes; add it to separate them",
 			slog.String("cluster", cfg.ClusterName),
-			slog.String("command", systemPoolCommand(cfg, p, systemPoolZone(cluster))))
+			slog.String("command", systemPoolCommand(cfg, p, systemPoolZone(cluster), disableAutoUpgrade)))
 	}
 }

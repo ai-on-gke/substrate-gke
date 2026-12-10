@@ -125,10 +125,33 @@ func TestWarnMissingSystemPools(t *testing.T) {
 }
 
 func TestSystemPoolCommand(t *testing.T) {
-	got := systemPoolCommand(systemPoolsConfig(), systemPools(systemPoolsConfig())[0], "us-west1-c")
+	got := systemPoolCommand(systemPoolsConfig(), systemPools(systemPoolsConfig())[0], "us-west1-c", false)
 	want := "gcloud container node-pools create ate-system-infra --cluster=substrate-poc --project=acme --location=us-west1-c --machine-type=e2-standard-4 --num-nodes=1 --node-labels=ate.dev/workloadType=ate-system-infra --node-taints=ate.dev/workloadType=ate-system-infra:NoSchedule --service-account=" + nodeSA + " --scopes=https://www.googleapis.com/auth/cloud-platform --shielded-secure-boot --shielded-integrity-monitoring"
 	if got != want {
 		t.Errorf("got  %s\nwant %s", got, want)
+	}
+	gotNoAuto := systemPoolCommand(systemPoolsConfig(), systemPools(systemPoolsConfig())[0], "us-west1-c", true)
+	if gotNoAuto != want+" --no-enable-autoupgrade" {
+		t.Errorf("no-channel got  %s\nwant %s", gotNoAuto, want+" --no-enable-autoupgrade")
+	}
+
+	// warnMissingSystemPools appends --no-enable-autoupgrade for no-channel clusters only.
+	c := systemPoolsConfig()
+	logs := captureLogs(t)
+	warnMissingSystemPools(c, &containerpb.Cluster{ReleaseChannel: &containerpb.ReleaseChannel{Channel: containerpb.ReleaseChannel_RAPID}})
+	if strings.Contains(logs.String(), "--no-enable-autoupgrade") {
+		t.Errorf("release-channel cluster warning unexpectedly included --no-enable-autoupgrade:\n%s", logs.String())
+	}
+	logs.Reset()
+	warnMissingSystemPools(c, &containerpb.Cluster{ReleaseChannel: &containerpb.ReleaseChannel{Channel: containerpb.ReleaseChannel_UNSPECIFIED}})
+	if !strings.Contains(logs.String(), "--no-enable-autoupgrade") {
+		t.Errorf("no-channel cluster warning missing --no-enable-autoupgrade:\n%s", logs.String())
+	}
+	logs.Reset()
+	c.AllowNodeAutoUpgrade = true
+	warnMissingSystemPools(c, &containerpb.Cluster{ReleaseChannel: &containerpb.ReleaseChannel{Channel: containerpb.ReleaseChannel_UNSPECIFIED}})
+	if strings.Contains(logs.String(), "--no-enable-autoupgrade") {
+		t.Errorf("AllowNodeAutoUpgrade=true unexpectedly included --no-enable-autoupgrade:\n%s", logs.String())
 	}
 }
 
@@ -138,10 +161,10 @@ func TestSystemPoolCommandRegional(t *testing.T) {
 	c := systemPoolsConfig()
 	c.ClusterLocation = c.Region
 	p := systemPools(c)[0]
-	if got := systemPoolCommand(c, p, "us-west1-a"); !strings.HasSuffix(got, " --location=us-west1 --machine-type=e2-standard-4 --num-nodes=1 --node-labels=ate.dev/workloadType=ate-system-infra --node-taints=ate.dev/workloadType=ate-system-infra:NoSchedule --service-account="+nodeSA+" --scopes=https://www.googleapis.com/auth/cloud-platform --shielded-secure-boot --shielded-integrity-monitoring --node-locations=us-west1-a") {
+	if got := systemPoolCommand(c, p, "us-west1-a", false); !strings.HasSuffix(got, " --location=us-west1 --machine-type=e2-standard-4 --num-nodes=1 --node-labels=ate.dev/workloadType=ate-system-infra --node-taints=ate.dev/workloadType=ate-system-infra:NoSchedule --service-account="+nodeSA+" --scopes=https://www.googleapis.com/auth/cloud-platform --shielded-secure-boot --shielded-integrity-monitoring --node-locations=us-west1-a") {
 		t.Errorf("regional command = %s", got)
 	}
-	if got := systemPoolCommand(c, p, ""); !strings.HasSuffix(got, " --node-locations=ZONE") {
+	if got := systemPoolCommand(c, p, "", false); !strings.HasSuffix(got, " --node-locations=ZONE") {
 		t.Errorf("command without a known zone = %s, want a ZONE placeholder", got)
 	}
 	logs := captureLogs(t)
