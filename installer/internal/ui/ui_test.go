@@ -4548,6 +4548,125 @@ func TestFilestoreSkippedAfterAFailureIsReportedAsFailed(t *testing.T) {
 	}
 }
 
+// On the v1.1 pin (where CSIDriverConfig was removed), the Filestore screen
+// defaults to Skip with a warning, and a pre-check stop that emits
+// FilestoreNothingChangedLine is recorded as a clean skip rather than a
+// partial-apply failure.
+func TestFilestoreScreenDefaultsToSkipOnV11AndCleanPreCheckStop(t *testing.T) {
+	deps := &Deps{
+		Setup:   state.NewSetup(),
+		Runner:  execx.DryRun{Delay: time.Millisecond},
+		GCP:     &gcp.Client{DryRun: true},
+		Builder: snapshot.NewBuilder(t.TempDir(), true),
+	}
+	deps.Setup.ProjectID, deps.Setup.ClusterName = "acme", "prod"
+	deps.Setup.ImageRepo, deps.Setup.ImageTag = snapshot.ReleaseRepo, snapshot.ReleaseVersion
+
+	scr := newFilestoreScreen(deps)
+	if scr.cursor != 1 {
+		t.Fatalf("cursor on v1.1 pin = %d, want 1 (Skip)", scr.cursor)
+	}
+	if view := scr.View(100); !strings.Contains(view, "#175") {
+		t.Errorf("Filestore view on v1.1 pin missing #175 warning:\n%s", view)
+	}
+
+	// Simulate choosing [1] Install and hitting a clean pre-check stop.
+	scr.Update(key("1"))
+	scr.Update(key("enter"))
+	scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: snapshot.FilestoreNothingChangedLine, Stderr: true}})
+	scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Done: true, Err: errors.New("exit status 1")}})
+	if scr.Update(key("s")) == nil {
+		t.Fatal("[s] after pre-check stop should move on")
+	}
+	if deps.Setup.FilestoreCSIFailed || deps.Setup.FilestoreCSIDeployed {
+		t.Errorf("skip after clean pre-check stop: failed=%v deployed=%v, want both false", deps.Setup.FilestoreCSIFailed, deps.Setup.FilestoreCSIDeployed)
+	}
+
+	// On an existing cluster with the managed addon on, both the #175 warning
+	// and the managed-addon warning / skip label must be shown.
+	deps.Setup.ClusterIsNew = false
+	deps.Setup.ClusterFilestoreAddon = true
+	scrAddon := newFilestoreScreen(deps)
+	viewAddon := scrAddon.View(100)
+	for _, want := range []string{"#175", "managed Filestore CSI driver is on", "keep GKE's managed Filestore CSI driver"} {
+		if !strings.Contains(viewAddon, want) {
+			t.Errorf("Filestore view on v1.1 + managed addon missing %q:\n%s", want, viewAddon)
+		}
+	}
+
+	// Sticky side-effect tracking: if run 1 fails past the pre-check and a
+	// retry hits a clean pre-check stop, skipping must still record
+	// FilestoreCSIFailed so cleanup mentions the Filestore service account.
+	scrSticky := newFilestoreScreen(deps)
+	scrSticky.Update(key("1"))
+	scrSticky.Update(key("enter"))
+	scrSticky.Update(execEvMsg{owner: scrSticky.comp, ev: execx.Event{Done: true, Err: errors.New("deploy.sh failed")}})
+	scrSticky.Update(key("r"))
+	scrSticky.Update(execEvMsg{owner: scrSticky.comp, ev: execx.Event{Line: snapshot.FilestoreNothingChangedLine, Stderr: true}})
+	scrSticky.Update(execEvMsg{owner: scrSticky.comp, ev: execx.Event{Done: true, Err: errors.New("transient kubectl error")}})
+	if scrSticky.Update(key("s")) == nil {
+		t.Fatal("[s] after retry pre-check stop should move on")
+	}
+	if !deps.Setup.FilestoreCSIFailed {
+		t.Fatal("skip after earlier mid-deploy failure + retry pre-check stop lost FilestoreCSIFailed")
+	}
+
+	// Re-entering after an earlier successful deploy: choosing Install resets
+	// FilestoreCSIDeployed, so hitting a pre-check stop and skipping must still
+	// record FilestoreCSIFailed rather than dropping the Filestore SA from cleanup.
+	deps.Setup.FilestoreCSIDeployed = true
+	deps.Setup.FilestoreCSIFailed = false
+	scrRedeploy := newFilestoreScreen(deps)
+	scrRedeploy.Update(key("1"))
+	scrRedeploy.Update(key("enter"))
+	scrRedeploy.Update(execEvMsg{owner: scrRedeploy.comp, ev: execx.Event{Line: snapshot.FilestoreNothingChangedLine, Stderr: true}})
+	scrRedeploy.Update(execEvMsg{owner: scrRedeploy.comp, ev: execx.Event{Done: true, Err: errors.New("transient kubectl error")}})
+	if scrRedeploy.Skip() == nil {
+		t.Fatal("Skip() after failed rerun should advance")
+	}
+	if !deps.Setup.FilestoreCSIFailed {
+		t.Fatal("skip after prior successful deploy + rerun pre-check stop lost FilestoreCSIFailed")
+	}
+
+	// /skip (via Skip()) must not skip while the deploy command is still running.
+	deps.Setup.FilestoreCSIDeployed = false
+	deps.Setup.FilestoreCSIFailed = false
+	scrRunning := newFilestoreScreen(deps)
+	scrRunning.Update(key("1"))
+	scrRunning.Update(key("enter"))
+	if scrRunning.Skip() != nil {
+		t.Fatal("Skip() must not advance while Filestore deploy is running")
+	}
+	scrRunning.comp.stop()
+
+	// Upgrade plan screen blocks non-release prebuilt tags on a v1.1+ tree and
+	// warns v1.0.x -> v1.1+ upgrades about the removed CSIDriverConfig CRD.
+	upDeps := &Deps{
+		Setup:      state.NewSetup(),
+		Runner:     execx.DryRun{Delay: time.Millisecond},
+		GCP:        &gcp.Client{DryRun: true},
+		Builder:    snapshot.NewBuilder(t.TempDir(), true),
+		UpgradeDir: t.TempDir(),
+	}
+	upDeps.Setup.ProjectID, upDeps.Setup.ClusterName, upDeps.Setup.Zone = "acme", "prod", "us-west1-c"
+	upDeps.Setup.InstalledVersion = "v1.0.0"
+	upDeps.Setup.InstalledCommit = strings.Repeat("a", 40)
+	upDeps.Setup.ImageRepo, upDeps.Setup.ImageTag = snapshot.ReleaseRepo, "latest"
+	blockedPlan := newUpgradePlanScreen(upDeps)
+	if blockedPlan.blocked == "" {
+		t.Fatal("expected prebuilt v1.1+ tree with tag \"latest\" to be blocked on upgrade plan screen")
+	}
+	upDeps.Setup.ImageTag = snapshot.ReleaseVersion
+	okPlan := newUpgradePlanScreen(upDeps)
+	if okPlan.blocked != "" {
+		t.Fatalf("unexpected block for v1.0.0 -> %s: %s", snapshot.ReleaseVersion, okPlan.blocked)
+	}
+	okPlan.Update(execEvMsg{owner: okPlan.fetch, ev: execx.Event{Done: true}})
+	if view := okPlan.View(120); !strings.Contains(view, "CSIDriverConfig") || !strings.Contains(view, "#175") {
+		t.Errorf("upgrade plan view for v1.0.0 -> v1.1+ missing Filestore warning:\n%s", view)
+	}
+}
+
 // The upgrade hand-over outgrew one panel line once it exported the
 // kubeconfig. Wider than the panel it breaks at its && joins, every line but
 // the last ending in the && that continues it, so the lines paste as the one

@@ -383,7 +383,13 @@ func (a *App) runSlash(name string) tea.Cmd {
 			}
 			return goNext
 		}
-		if s == state.FilestoreCSI || s == state.Autoscaling || s == state.Demo {
+		if s == state.FilestoreCSI {
+			if sk, ok := a.cur.(interface{ Skip() tea.Cmd }); ok {
+				return sk.Skip()
+			}
+			return goNext
+		}
+		if s == state.Autoscaling || s == state.Demo {
 			return goNext
 		}
 	case "log", "l", "view":

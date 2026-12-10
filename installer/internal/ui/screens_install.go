@@ -513,18 +513,48 @@ func (s *sandboxScreen) View(w int) string {
 // ─── Install Filestore CSI driver ──────────────────────────────────────────
 
 type filestoreScreen struct {
-	deps   *Deps
-	cursor int
-	comp   *execComp
+	deps           *Deps
+	cursor         int
+	comp           *execComp
+	nothingChanged bool
+	everChanged    bool
+	v11Unsupported bool
 }
 
 func newFilestoreScreen(deps *Deps) *filestoreScreen {
-	return &filestoreScreen{deps: deps}
+	scr := &filestoreScreen{
+		deps:           deps,
+		everChanged:    deps.Setup.FilestoreCSIDeployed || deps.Setup.FilestoreCSIFailed,
+		v11Unsupported: snapshot.TargetIsV11OrLater(deps.Builder, deps.Setup),
+	}
+	if scr.v11Unsupported {
+		// Default to Skip while the v1.1+ CsiDriver overlay is tracked in #175.
+		scr.cursor = 1
+	}
+	return scr
 }
 
 func (s *filestoreScreen) Init() tea.Cmd      { return nil }
 func (s *filestoreScreen) CapturesText() bool { return false }
 func (s *filestoreScreen) logComp() *execComp { return s.comp }
+
+func (s *filestoreScreen) Skip() tea.Cmd {
+	if s.comp != nil {
+		if s.comp.running() {
+			return nil
+		}
+		if s.comp.ok() {
+			s.everChanged = true
+			s.deps.Setup.FilestoreCSIDeployed, s.deps.Setup.FilestoreCSIFailed = true, false
+			return goNext
+		}
+		if s.comp.failed != nil {
+			s.deps.Setup.FilestoreCSIFailed = s.everChanged || !s.nothingChanged
+			return goNext
+		}
+	}
+	return goNext
+}
 
 func (s *filestoreScreen) Hints() []Hint {
 	if s.comp != nil {
@@ -541,6 +571,18 @@ func (s *filestoreScreen) Hints() []Hint {
 
 func (s *filestoreScreen) Update(msg tea.Msg) tea.Cmd {
 	if s.comp != nil {
+		if m, ok := msg.(execEvMsg); ok && m.owner == s.comp {
+			if !m.ev.Done {
+				if strings.Contains(m.ev.Line, snapshot.FilestoreNothingChangedLine) {
+					s.nothingChanged = true
+				}
+			} else if m.ev.Err != nil && !s.nothingChanged {
+				// Sticky across retries: once any attempt failed past the
+				// pre-check, a later pre-check stop must not hide earlier
+				// side effects (disabled addon / IAM grants).
+				s.everChanged = true
+			}
+		}
 		if cmd, handled := s.comp.update(msg); handled {
 			return cmd
 		}
@@ -548,19 +590,20 @@ func (s *filestoreScreen) Update(msg tea.Msg) tea.Cmd {
 			switch key.String() {
 			case "enter":
 				if s.comp.ok() {
+					s.everChanged = true
 					s.deps.Setup.FilestoreCSIDeployed, s.deps.Setup.FilestoreCSIFailed = true, false
 					return goNext
 				}
 			case "r":
 				if s.comp.failed != nil {
+					s.nothingChanged = false
 					return s.comp.restart()
 				}
 			case "s":
 				if s.comp.failed != nil {
-					// Skipped from a failure, not instead of a run: the
-					// summaries say "failed", since the run may have
-					// changed things.
-					s.deps.Setup.FilestoreCSIFailed = true
+					// Only treat skipping as clean when neither this attempt
+					// nor any earlier attempt got past the pre-check.
+					s.deps.Setup.FilestoreCSIFailed = s.everChanged || !s.nothingChanged
 					return goNext
 				}
 			}
@@ -585,6 +628,7 @@ func (s *filestoreScreen) Update(msg tea.Msg) tea.Cmd {
 		if s.cursor == 1 {
 			return goNext
 		}
+		s.nothingChanged = false
 		s.deps.Setup.FilestoreCSIDeployed, s.deps.Setup.FilestoreCSIFailed = false, false
 		s.comp = newExecComp(s.deps.Runner, s.deps.Builder.DeployFilestoreCSI(s.deps.Setup), steps.FilestoreCSI(), s.deps.LogPath)
 		return s.comp.start()
@@ -597,17 +641,21 @@ func (s *filestoreScreen) View(w int) string {
 	b.WriteString(theme.Title.Render(state.FilestoreCSI.Title()) + "\n")
 	st := s.deps.Setup
 	skip := "[2] Skip — I'll configure storage drivers later"
+	b.WriteString(theme.Subtle.Width(max(w-2, 20)).Render("Optional: install GCP Filestore CSI Driver configured for Substrate.") + "\n")
 	if !st.ClusterIsNew && st.ClusterFilestoreAddon {
 		// The managed driver is on and may be serving workloads. Installing
 		// turns it off before Substrate's driver is up, so say that here;
 		// skipping leaves the managed driver as it is. Wrapped to the
 		// content width, or Bubble Tea's renderer cuts it at the edge.
-		b.WriteString(theme.Subtle.Width(max(w-2, 20)).Render("Optional: install GCP Filestore CSI Driver configured for Substrate.") + "\n")
-		b.WriteString(theme.Warning.Width(max(w-2, 20)).Render("GKE's managed Filestore CSI driver is on for this cluster. Installing turns it off first, so pods using Filestore volumes lose their driver until Substrate's is running.") + "\n\n")
+		b.WriteString(theme.Warning.Width(max(w-2, 20)).Render("GKE's managed Filestore CSI driver is on for this cluster. Installing turns it off first, so pods using Filestore volumes lose their driver until Substrate's is running.") + "\n")
 		skip = "[2] Skip — keep GKE's managed Filestore CSI driver"
-	} else {
-		b.WriteString(theme.Subtle.Render("Optional: install GCP Filestore CSI Driver configured for Substrate.\nNote: This will disable the managed Filestore CSI driver if enabled.") + "\n\n")
+	} else if !s.v11Unsupported {
+		b.WriteString(theme.Subtle.Render("Note: This will disable the managed Filestore CSI driver if enabled.") + "\n")
 	}
+	if s.v11Unsupported {
+		b.WriteString(theme.Warning.Width(max(w-2, 20)).Render("Substrate v1.1+ removed CSIDriverConfig in favor of CsiDriver, so this step is not yet supported on Substrate v1.1+ (tracked in #175). Skip is selected by default.") + "\n")
+	}
+	b.WriteString("\n")
 
 	if s.comp != nil {
 		b.WriteString(s.comp.view(w))

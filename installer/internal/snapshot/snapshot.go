@@ -58,12 +58,12 @@ const (
 	// images, which have to have been built from it.
 	//
 	// It is a release commit rather than a commit of main: the commit
-	// upstream's v1.0.0 tag names. Releases from v1.0.0-rc.1 on publish
+	// upstream's v1.1.0-rc.1 tag names. Releases from v1.0.0-rc.1 on publish
 	// their images (ghcr.io/agent-substrate/substrate).
 	//
 	// Bump this to move to a newer Substrate, and update MinGoVersion to
 	// match the `go` directive in that revision's go.mod.
-	Commit = "b34fbee742906494b5eb4f1f36987176bf8770a4"
+	Commit = "9b84e8b4bf35ff343e2b1e022564fb4c97083df7"
 
 	// MinGoVersion mirrors the `go` directive in go.mod at Commit. The doctor
 	// prefers the real go.mod once the tree is on disk and falls back to this
@@ -91,7 +91,7 @@ const (
 	//
 	// Both are defaults, not limits: the images step takes any registry and
 	// tag, along with the commit those images were built from.
-	ReleaseVersion = "v1.0.0"
+	ReleaseVersion = "v1.1.0-rc.1"
 )
 
 // TransferGSAName is the snapshot transfer service account's name: what
@@ -511,6 +511,9 @@ type Builder struct {
 	repo, commit string
 	// envoy records whether the chosen revision builds envoy-dataplane.
 	envoy bool
+	// noCSIDriverConfig records whether the chosen revision has generated CRDs
+	// without ate.dev_csidriverconfigs.yaml (Substrate v1.1+).
+	noCSIDriverConfig bool
 	// lock, while open, is the shared flock marking Root as in use by this
 	// process. Taken by Lock, released by Cleanup (or process exit).
 	lock *os.File
@@ -538,7 +541,7 @@ func (b *Builder) SourceCommit() string { return b.commit }
 // build produces are never mistaken for another's. A tree the user supplied
 // with --substrate-root is theirs, and is left exactly where it is.
 func (b *Builder) UseSource(rev Revision) {
-	b.repo, b.commit, b.envoy = rev.Repo, rev.Commit, rev.EnvoyDataplane
+	b.repo, b.commit, b.envoy, b.noCSIDriverConfig = rev.Repo, rev.Commit, rev.EnvoyDataplane, rev.NoCSIDriverConfig
 	if !b.Managed {
 		return
 	}
@@ -629,9 +632,16 @@ func UnsupportedDataplane() string {
 
 // dataplaneEnv passes Dataplane to ate-setup, replacing any value the caller
 // exported. The doctor has already refused another value; this keeps a run
-// that skipped it on envoy too.
+// that skipped it on envoy too. It also pins the built-in ingress/egress
+// gateways on: ate-setup from v1.1 reads ATE_INSTALL_NO_ATENET_ROUTER and
+// ATE_INSTALL_NO_ATENET_EGRESS from the environment, and either being true
+// conflicts with the allowlist and credential provider the installer sets.
 func dataplaneEnv() []string {
-	return []string{"ATE_ATENET_DATAPLANE=" + Dataplane}
+	return []string{
+		"ATE_ATENET_DATAPLANE=" + Dataplane,
+		"ATE_INSTALL_NO_ATENET_ROUTER=false",
+		"ATE_INSTALL_NO_ATENET_EGRESS=false",
+	}
 }
 
 // HasEnvoyDockerfile reports whether the Substrate tree at root builds the
@@ -639,6 +649,21 @@ func dataplaneEnv() []string {
 func HasEnvoyDockerfile(root string) bool {
 	_, err := os.Stat(filepath.Join(root, EnvoyDockerfile))
 	return err == nil
+}
+
+// HasCSIDriverConfigCRD reports whether root has a generated CRD directory on
+// disk (known) and whether that directory still ships CSIDriverConfigCRD (has).
+// Substrate v1.1+ removed CSIDriverConfig in favor of CsiDriver.
+func HasCSIDriverConfigCRD(root string) (known, has bool) {
+	if root == "" {
+		return false, false
+	}
+	info, err := os.Stat(filepath.Join(root, GeneratedCRDsDir))
+	if err != nil || !info.IsDir() {
+		return false, false
+	}
+	_, err = os.Stat(filepath.Join(root, CSIDriverConfigCRD))
+	return true, err == nil
 }
 
 // env builds the environment both upstream tools read, mirroring
@@ -1344,7 +1369,7 @@ func microVMEnv(base []string) []string {
 // the checkout selects how InstallMicroVMDeps stages the assets:
 // agent-substrate/substrate#2092 ported it into ate-setup (`deploy
 // sandboxconfig --sandbox-classes`) and deleted it in the same commit, so the
-// script and the flag never coexist. The pinned Commit (v1.0.0) is past
+// script and the flag never coexist. The pinned Commit (v1.1.0-rc.1) is past
 // #2092 and takes the ate-setup branch; v1.0.0-rc.1 and the older commits the
 // images step accepts still have the script.
 const legacyMicroVMScript = "hack/install-microvm-deps.sh"
@@ -1439,31 +1464,75 @@ const FilestoreAPICheckLine = "Checking the cluster serves the overlay's CSIDriv
 // managed driver is already off, so the checklist row lights either way.
 const FilestoreAddonOffLine = "The managed GKE Filestore CSI Driver addon is off; nothing to disable."
 
+// FilestoreNothingChangedLine is emitted by filestoreAPICheck whenever the
+// pre-check aborts before disabling the managed addon or touching IAM, so the
+// wizard can distinguish a clean pre-check stop from a mid-deploy failure.
+const FilestoreNothingChangedLine = "Nothing was changed: no IAM binding was granted and the managed Filestore addon was left as it is."
+
 // filestoreAPICheck runs in the overlay directory, before anything is
-// changed, and fails the step when the cluster does not serve the apiVersion
-// of the overlay's CSIDriverConfig. The overlay was written against
-// ate.dev/v1alpha1, which agent-substrate/substrate#2996 stopped serving
-// before v1.0.0-rc.1 (kubernetes-sigs/gcp-filestore-csi-driver#1416), until
-// kubernetes-sigs/gcp-filestore-csi-driver#1420 moved it to ate.dev/v1. Left
-// to deploy.sh, a mismatch was found at the Kustomize apply, after it had granted
-// roles/file.editor and the step had turned the managed addon off, and the
-// apply itself had already created the namespace, Deployment and DaemonSet
-// (#114). The version is read from the clone rather than assumed, so the
-// check follows the overlay when it moves.
+// changed, and fails the step when the cluster runs Substrate v1.1+ (which
+// removed CSIDriverConfig in favor of CsiDriver, even if an upgraded v1.0.x
+// cluster still retains the old CRD) or does not serve the apiVersion of the
+// overlay's CSIDriverConfig. Left to deploy.sh, a mismatch was found at the
+// Kustomize apply, after it had granted roles/file.editor and the step had
+// turned the managed addon off (#114).
 const filestoreAPICheck = `want=$(sed -n 's|^apiVersion:[[:space:]]*\(ate\.dev/[^[:space:]]*\).*|\1|p' csi_driver_config.yaml | head -n 1)
 if [[ -z "${want}" ]]; then
   echo "error: could not read the CSIDriverConfig apiVersion from the overlay's csi_driver_config.yaml; its layout has changed" >&2
   exit 1
 fi
 echo "` + FilestoreAPICheckLine + ` (${want})..."
-served=$(kubectl get crd csidriverconfigs.ate.dev -o jsonpath='{range .spec.versions[?(@.served==true)]}{.name}{" "}{end}' 2>/dev/null || true)
+api_img=$(kubectl -n ate-system get deployment ate-api-server --ignore-not-found -o jsonpath='{.spec.template.spec.containers[?(@.name=="ate-api-server")].image}' 2>/dev/null || true)
+api_ver=""
+api_tag="${api_img%@*}"
+api_tag="${api_tag##*:}"
+if [[ "${api_tag}" =~ ^v[0-9]+\.[0-9]+ ]]; then
+  api_ver="${api_tag}"
+fi
+if [[ -z "${api_ver}" && -n "${api_img}" ]]; then
+  api_build=$(kubectl -n ate-system exec deploy/ate-api-server -- /ko-app/ateapi --version 2>/dev/null || true)
+  if [[ "${api_build}" =~ (v[0-9]+\.[0-9]+[^[:space:]]*) ]]; then
+    api_ver="${BASH_REMATCH[1]}"
+  fi
+fi
+if [[ "${api_ver}" =~ ^v([0-9]+)\.([0-9]+) ]]; then
+  api_major=$((10#${BASH_REMATCH[1]}))
+  api_minor=$((10#${BASH_REMATCH[2]}))
+  if (( api_major > 1 || (api_major == 1 && api_minor >= 1) )); then
+    echo "error: cluster runs Substrate ${api_ver}; Substrate v1.1+ removed CSIDriverConfig in favor of CsiDriver." >&2
+    echo "` + FilestoreNothingChangedLine + `" >&2
+    echo "Skip this step for now; v1.1+ Filestore support is tracked in https://github.com/ai-on-gke/substrate-gke/issues/175." >&2
+    exit 1
+  fi
+fi
+crd_err=$(mktemp)
+served=$(kubectl get crd csidriverconfigs.ate.dev -o jsonpath='{range .spec.versions[?(@.served==true)]}{.name}{" "}{end}' 2>"${crd_err}") || crd_rc=$?
+if [[ "${crd_rc:-0}" -ne 0 ]]; then
+  if grep -qE '\(NotFound\)|customresourcedefinitions\.apiextensions\.k8s\.io "csidriverconfigs\.ate\.dev" not found' "${crd_err}"; then
+    if [[ -n "${api_img}" ]] || kubectl get deployment ate-api-server -n ate-system >/dev/null 2>&1; then
+      echo "error: Substrate is running, but the cluster has no csidriverconfigs.ate.dev CRD (Substrate v1.1 removed CSIDriverConfig in favor of CsiDriver)." >&2
+      echo "` + FilestoreNothingChangedLine + `" >&2
+      echo "Skip this step for now; v1.1+ Filestore support is tracked in https://github.com/ai-on-gke/substrate-gke/issues/175." >&2
+    else
+      echo "error: the cluster has no csidriverconfigs.ate.dev CRD; Substrate's control plane has to be on before its Filestore driver" >&2
+      echo "` + FilestoreNothingChangedLine + `" >&2
+    fi
+  else
+    cat "${crd_err}" >&2
+    echo "` + FilestoreNothingChangedLine + `" >&2
+  fi
+  rm -f "${crd_err}"
+  exit 1
+fi
+rm -f "${crd_err}"
 if [[ -z "${served}" ]]; then
-  echo "error: the cluster has no csidriverconfigs.ate.dev CRD; Substrate's control plane has to be on before its Filestore driver" >&2
+  echo "error: the cluster's csidriverconfigs.ate.dev CRD serves no version" >&2
+  echo "` + FilestoreNothingChangedLine + `" >&2
   exit 1
 fi
 if [[ " ${served} " != *" ${want#ate.dev/} "* ]]; then
   echo "error: the Filestore overlay's CSIDriverConfig is written against ${want}, but this cluster serves csidriverconfigs.ate.dev as: ${served% }" >&2
-  echo "Nothing was changed: no IAM binding was granted and the managed Filestore addon was left as it is." >&2
+  echo "` + FilestoreNothingChangedLine + `" >&2
   echo "The overlay and this Substrate disagree on the CSIDriverConfig version; skip this step, or install a Substrate that serves ${want}." >&2
   exit 1
 fi
@@ -1534,11 +1603,10 @@ echo "roles/file.editor is granted to ${FILESTORE_GSA}."`
 // Past that export, the script does nothing it cannot take back until
 // filestoreAPICheck has passed: the clone and the check come first, the
 // addon update and deploy.sh (which grants IAM before it applies) after.
-// The clone is of HEAD, not a pin: no revision of the overlay serves
-// ate.dev/v1 yet, so a pin would only fix the failure in place, while HEAD
-// picks up the upstream fix when it lands and the check keeps the step
-// honest until then. After deploy.sh, filestoreGrantCheck makes sure the
-// role it may have failed to grant is there.
+// The clone is of HEAD rather than a pin until #148/#175 pin an upstream
+// revision that covers Substrate v1.1+ (CsiDriver / ExternalVolumeClass); the
+// check keeps the step honest until then. After deploy.sh, filestoreGrantCheck
+// makes sure the role it may have failed to grant is there.
 func (b *Builder) DeployFilestoreCSI(st *state.Setup) execx.Spec {
 	// Wizard answers reach this script as text, so they are quoted for the
 	// same reason the fetch preamble quotes its paths.
@@ -1564,46 +1632,55 @@ func (b *Builder) DeployFilestoreCSI(st *state.Setup) execx.Spec {
 		filestoreGrantCheck,
 	), "\n")
 
+	simLines := []string{
+		"Cloning into 'gcp-filestore-csi-driver'...",
+		FilestoreAPICheckLine + " (ate.dev/v1)...",
+		"The cluster serves csidriverconfigs.ate.dev as: v1",
+		"Disabling managed GKE Filestore CSI Driver addon...",
+		"Updating " + st.ClusterName + "...",
+		"Updated [" + st.ClusterName + "].",
+		"=================================================================",
+		"  🚀 GKE Substrate Filestore CSI Driver Overlay Deployment",
+		"=================================================================",
+		"📋 Configuration:",
+		"   - GCP Project ID     : " + st.ProjectID,
+		"   - GCP Service Account: substrate-filestore-csi@" + st.ProjectID + ".iam.gserviceaccount.com",
+		"=================================================================",
+		"🔐 Configuring Service Account & IAM Bindings...",
+		"   - Verifying default Service Account existence...",
+		"   - Service Account already exists (Skipping creation).",
+		"   - Granting 'roles/file.editor' to the default Service Account on project " + st.ProjectID + "...",
+		"   - Binding Workload Identity User role to the Kubernetes ServiceAccount...",
+		"⚙️  Generating serviceaccount_patch.yaml with service account 'substrate-filestore-csi@" + st.ProjectID + ".iam.gserviceaccount.com'...",
+		"📦 Applying Substrate Filestore CSI Driver Overlay via Kustomize...",
+		"serviceaccount/gcp-filestore-csi-controller-sa configured",
+		"service/csi-filestore-controller created",
+		"csidriverconfig.ate.dev/filestore.csi.storage.gke.io created",
+		"deployment.apps/gcp-filestore-csi-controller configured",
+		"daemonset.apps/gcp-filestore-csi-node configured",
+		"=================================================================",
+		"✅ Deployment complete!",
+		"   - CSI Driver & Substrate CSIDriverConfig applied.",
+		"   - Check controller status : kubectl get pods -n gcp-filestore-csi-driver",
+		"   - Check Substrate driver  : kubectl get csidriverconfig",
+		"=================================================================",
+		FilestoreGrantCheckLine + " (" + FilestoreServiceAccount + "@" + st.ProjectID + ".iam.gserviceaccount.com)...",
+		"roles/file.editor is granted to " + FilestoreServiceAccount + "@" + st.ProjectID + ".iam.gserviceaccount.com.",
+	}
+	if TargetIsV11OrLater(b, st) {
+		// Dry-run always finishes successfully; note that this transcript is
+		// illustrative of v1.0.x while v1.1+ stops at the API pre-check (#175).
+		simLines = append([]string{
+			"(dry-run: illustrative of Substrate v1.0.x; on v1.1+ this step stops at the API pre-check without changing anything, see #175)",
+		}, simLines...)
+	}
+
 	return execx.Spec{
-		Label:   "deploy filestore csi driver",
-		Display: deployCmd,
-		Argv:    []string{"bash", "-c", script},
-		Env:     b.env(st),
-		SimLines: []string{
-			"Cloning into 'gcp-filestore-csi-driver'...",
-			FilestoreAPICheckLine + " (ate.dev/v1)...",
-			"The cluster serves csidriverconfigs.ate.dev as: v1",
-			"Disabling managed GKE Filestore CSI Driver addon...",
-			"Updating " + st.ClusterName + "...",
-			"Updated [" + st.ClusterName + "].",
-			"=================================================================",
-			"  🚀 GKE Substrate Filestore CSI Driver Overlay Deployment",
-			"=================================================================",
-			"📋 Configuration:",
-			"   - GCP Project ID     : " + st.ProjectID,
-			"   - GCP Service Account: substrate-filestore-csi@" + st.ProjectID + ".iam.gserviceaccount.com",
-			"=================================================================",
-			"🔐 Configuring Service Account & IAM Bindings...",
-			"   - Verifying default Service Account existence...",
-			"   - Service Account already exists (Skipping creation).",
-			"   - Granting 'roles/file.editor' to the default Service Account on project " + st.ProjectID + "...",
-			"   - Binding Workload Identity User role to the Kubernetes ServiceAccount...",
-			"⚙️  Generating serviceaccount_patch.yaml with service account 'substrate-filestore-csi@" + st.ProjectID + ".iam.gserviceaccount.com'...",
-			"📦 Applying Substrate Filestore CSI Driver Overlay via Kustomize...",
-			"serviceaccount/gcp-filestore-csi-controller-sa configured",
-			"service/csi-filestore-controller created",
-			"csidriverconfig.ate.dev/filestore.csi.storage.gke.io created",
-			"deployment.apps/gcp-filestore-csi-controller configured",
-			"daemonset.apps/gcp-filestore-csi-node configured",
-			"=================================================================",
-			"✅ Deployment complete!",
-			"   - CSI Driver & Substrate CSIDriverConfig applied.",
-			"   - Check controller status : kubectl get pods -n gcp-filestore-csi-driver",
-			"   - Check Substrate driver  : kubectl get csidriverconfig",
-			"=================================================================",
-			FilestoreGrantCheckLine + " (" + FilestoreServiceAccount + "@" + st.ProjectID + ".iam.gserviceaccount.com)...",
-			"roles/file.editor is granted to " + FilestoreServiceAccount + "@" + st.ProjectID + ".iam.gserviceaccount.com.",
-		},
+		Label:    "deploy filestore csi driver",
+		Display:  deployCmd,
+		Argv:     []string{"bash", "-c", script},
+		Env:      b.env(st),
+		SimLines: simLines,
 	}
 }
 

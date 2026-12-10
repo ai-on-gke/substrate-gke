@@ -386,7 +386,7 @@ func newUpgradePlanScreen(deps *Deps) *upgradePlanScreen {
 	s := &upgradePlanScreen{deps: deps}
 	st := deps.Setup
 	next := deps.Builder.SubstrateVersion(st)
-	err := snapshot.CheckUpgrade(st.InstalledVersion, next)
+	err := snapshot.CheckUpgradeForTarget(st.InstalledVersion, next, st.Prebuilt() && snapshot.TargetIsV11OrLater(deps.Builder, st))
 	if err == nil {
 		err = snapshot.CheckImageSource(st)
 	}
@@ -488,6 +488,9 @@ func (s *upgradePlanScreen) View(w int) string {
 			"Fetching the installed tree and the new one for %s. Nothing on the cluster changes here.", st.ClusterName)) + "\n\n")
 		b.WriteString(s.fetch.view(w))
 		if s.fetch.ok() {
+			if warn := s.deps.Builder.FilestoreUpgradeWarning(st); warn != "" {
+				b.WriteString("\n" + theme.Warning.Width(w-4).Render(warn) + "\n")
+			}
 			b.WriteString("\n" + theme.Title.Render("Next: set up "+snapshot.UpgradeHome+", the directory the upgrade runbook works in") + "\n")
 			b.WriteString(theme.Subtle.Width(w-4).Render(strings.Join([]string{
 				"  · old.yaml and new.yaml: copies of the cluster's ate-setup record",
