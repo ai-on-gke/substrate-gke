@@ -125,25 +125,55 @@ func TestProgressNeverMovesBackward(t *testing.T) {
 // the installer's own check of the roles/file.editor grant.
 func TestFilestoreCSIChecklistTracksDeployOutput(t *testing.T) {
 	items := FilestoreCSI()
-	lines := []string{
-		"Cloning into 'gcp-filestore-csi-driver'...",
-		snapshot.FilestoreAPICheckLine + " (ate.dev/v1)...",
-		"The cluster serves csidriverconfigs.ate.dev as: v1",
-		"Disabling managed GKE Filestore CSI Driver addon...",
-		"Updating [prod]...",
-		"  🚀 GKE Substrate Filestore CSI Driver Overlay Deployment",
-		"🔐 Configuring Service Account & IAM Bindings...",
-		"📦 Applying Substrate Filestore CSI Driver Overlay via Kustomize...",
-		"✅ Deployment complete!",
-		snapshot.FilestoreGrantCheckLine + " (substrate-filestore-csi@acme.iam.gserviceaccount.com)...",
-		"roles/file.editor is granted to substrate-filestore-csi@acme.iam.gserviceaccount.com.",
+	for _, tc := range []struct {
+		name  string
+		lines []string
+		wants []int
+	}{
+		{
+			name: "v1.0 CSIDriverConfig",
+			lines: []string{
+				"Fetching Filestore CSI driver overlay (b6aaee9)...",
+				snapshot.FilestoreAPICheckLine + "...",
+				"The cluster serves csidriverconfigs.ate.dev as: v1",
+				"Disabling managed GKE Filestore CSI Driver addon...",
+				"Updating [prod]...",
+				"  🚀 GKE Substrate Filestore CSI Driver Overlay Deployment",
+				"🔐 Configuring Service Account & IAM Bindings...",
+				"📦 Applying Substrate Filestore CSI Driver Overlay via Kustomize...",
+				"🔌 Applying Substrate CSIDriverConfig CRD (Substrate v1.0.x)...",
+				"✅ Deployment complete!",
+				snapshot.FilestoreGrantCheckLine + " (substrate-filestore-csi@acme.iam.gserviceaccount.com)...",
+				"roles/file.editor is granted to substrate-filestore-csi@acme.iam.gserviceaccount.com.",
+			},
+			wants: []int{0, 1, 1, 2, 2, 2, 3, 4, 4, 4, 5, 5},
+		},
+		{
+			name: "v1.1 CsiDriver",
+			lines: []string{
+				"Fetching Filestore CSI driver overlay (b6aaee9)...",
+				"Building kubectl-ate from Substrate checkout...",
+				snapshot.FilestoreAPICheckLine + "...",
+				"The cluster serves the Substrate v1.1+ CsiDriver API (ExternalVolumes enabled).",
+				snapshot.FilestoreAddonOffLine,
+				"🔐 Configuring Service Account & IAM Bindings...",
+				"📦 Applying Substrate Filestore CSI Driver Overlay via Kustomize...",
+				"🔌 Registering Substrate CsiDriver 'csi-filestore'...",
+				"✅ Deployment complete!",
+				snapshot.FilestoreGrantCheckLine + " (substrate-filestore-csi@acme.iam.gserviceaccount.com)...",
+			},
+			wants: []int{0, 0, 1, 1, 2, 3, 4, 4, 4, 5},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for i, want := range tc.wants {
+				if got := feed(items, tc.lines[:i+1]); got != want {
+					t.Fatalf("after %d lines active = %d, want %d", i+1, got, want)
+				}
+			}
+		})
 	}
-	for i, want := range []int{0, 1, 1, 2, 2, 2, 3, 4, 4, 5, 5} {
-		if got := feed(items, lines[:i+1]); got != want {
-			t.Fatalf("after %d lines active = %d, want %d", i+1, got, want)
-		}
-	}
-	if items[1].Label != "Check the cluster serves the overlay's CSIDriverConfig API" || !strings.HasPrefix(items[2].Label, "Disable managed") {
+	if items[1].Label != "Check the cluster serves a compatible Substrate CSI API" || !strings.HasPrefix(items[2].Label, "Disable managed") {
 		t.Errorf("the API check row must come before the addon row: %q, %q", items[1].Label, items[2].Label)
 	}
 }
