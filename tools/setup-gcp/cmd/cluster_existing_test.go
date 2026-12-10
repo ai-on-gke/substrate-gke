@@ -398,16 +398,22 @@ func TestBootstrapLeavesExistingNodeAutoUpgradeAlone(t *testing.T) {
 		}
 	})
 
-	t.Run("existing cluster with expired UNTIL_END_OF_SUPPORT tells user to upgrade minor version", func(t *testing.T) {
-		for _, exclusionName := range []string{noNodeUpgradesExclusionName, "custom-eos-exclusion"} {
-			t.Run(exclusionName, func(t *testing.T) {
+	t.Run("existing cluster with expired UNTIL_END_OF_SUPPORT includes runnable command and EoS upgrade note", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			wantRemove bool
+		}{
+			{noNodeUpgradesExclusionName, true},
+			{"custom-eos-exclusion", false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
 				f := newFakeGCP(t)
 				cl := syncedCluster()
 				cl.ReleaseChannel = &containerpb.ReleaseChannel{Channel: containerpb.ReleaseChannel_RAPID}
 				cl.MaintenancePolicy = &containerpb.MaintenancePolicy{
 					Window: &containerpb.MaintenanceWindow{
 						MaintenanceExclusions: map[string]*containerpb.TimeWindow{
-							exclusionName: {
+							tc.name: {
 								StartTime: timestamppb.New(nowUTC().Add(-48 * time.Hour)),
 								EndTime:   timestamppb.New(nowUTC().Add(-time.Hour)),
 								Options: &containerpb.TimeWindow_MaintenanceExclusionOptions{
@@ -428,8 +434,18 @@ func TestBootstrapLeavesExistingNodeAutoUpgradeAlone(t *testing.T) {
 					t.Fatal(err)
 				}
 				out := logs.String()
-				if !strings.Contains(out, "reached end of support") || !strings.Contains(out, exclusionName) || strings.Contains(out, "--add-maintenance-exclusion-name") {
-					t.Errorf("expired EoS remedy should name %q and ask to upgrade minor version, not re-add:\n%s", exclusionName, out)
+				for _, want := range []string{
+					"--add-maintenance-exclusion-name=" + noNodeUpgradesExclusionName,
+					tc.name,
+					"upgrade the minor version first",
+				} {
+					if !strings.Contains(out, want) {
+						t.Errorf("expired EoS remedy missing %q:\n%s", want, out)
+					}
+				}
+				hasRemove := strings.Contains(out, "--remove-maintenance-exclusion="+noNodeUpgradesExclusionName)
+				if hasRemove != tc.wantRemove {
+					t.Errorf("expired EoS remedy hasRemove = %v, want %v:\n%s", hasRemove, tc.wantRemove, out)
 				}
 			})
 		}

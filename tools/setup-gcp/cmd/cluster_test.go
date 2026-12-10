@@ -1037,7 +1037,7 @@ func TestBuildCreateClusterRequest_NodeAutoUpgrade(t *testing.T) {
 				if !ok {
 					t.Fatalf("missing maintenance exclusion %q: %+v", noNodeUpgradesExclusionName, exclusions)
 				}
-				wantStart := fixedNow.Add(-exclusionClockSkew).Truncate(time.Second)
+				wantStart := fixedNow.Truncate(time.Second)
 				if got := w.GetStartTime().AsTime(); !got.Equal(wantStart) {
 					t.Errorf("exclusion startTime = %v, want %v", got, wantStart)
 				}

@@ -41,11 +41,10 @@ import (
 // worker nodes and crash awake actors (#174).
 const noNodeUpgradesExclusionName = "substrate-no-node-upgrades"
 
-// exclusionClockSkew is the tolerance applied when stamping a new maintenance
-// exclusion's start time and when checking whether an existing exclusion is
-// already active. Backdating the start time protects a new cluster immediately
-// even if the creating workstation's clock runs fast, and allowing skew on the
-// check avoids false warnings when re-running from a machine whose clock lags.
+// exclusionClockSkew is the clock-skew tolerance applied when checking whether
+// an existing maintenance exclusion is already active, so re-running from a
+// host whose clock lags behind the creating machine does not emit a false
+// warning.
 const exclusionClockSkew = 5 * time.Minute
 
 // nowUTC returns the current UTC time; overridden in tests for determinism.
@@ -180,7 +179,7 @@ func buildCreateClusterRequest(parent string, cfg *Config) *containerpb.CreateCl
 				Window: &containerpb.MaintenanceWindow{
 					MaintenanceExclusions: map[string]*containerpb.TimeWindow{
 						noNodeUpgradesExclusionName: {
-							StartTime: timestamppb.New(nowUTC().Add(-exclusionClockSkew).Truncate(time.Second)),
+							StartTime: timestamppb.New(nowUTC().Truncate(time.Second)),
 							Options: &containerpb.TimeWindow_MaintenanceExclusionOptions{
 								MaintenanceExclusionOptions: &containerpb.MaintenanceExclusionOptions{
 									Scope:           containerpb.MaintenanceExclusionOptions_NO_MINOR_OR_NODE_UPGRADES,
@@ -645,18 +644,19 @@ func createClusterIdempotent(ctx context.Context, cfg *Config) error {
 				cfg.ClusterName, cfg.ClusterLocation, cfg.ProjectID, noNodeUpgradesExclusionName,
 			)
 			existing := cluster.GetMaintenancePolicy().GetWindow().GetMaintenanceExclusions()[noNodeUpgradesExclusionName]
-			if expiredName, expired := expiredEndOfSupportExclusion(cluster); expired {
-				remedy = fmt.Sprintf(
-					"the cluster's minor version has reached end of support (exclusion %s expired); upgrade the cluster's minor version to re-extend the UNTIL_END_OF_SUPPORT exclusion",
-					expiredName,
-				)
-			} else if existing != nil {
+			if existing != nil {
 				remedy = fmt.Sprintf(
 					"gcloud container clusters update %s --location=%s --project=%s --remove-maintenance-exclusion=%s && %s",
 					cfg.ClusterName, cfg.ClusterLocation, cfg.ProjectID, noNodeUpgradesExclusionName, addCmd,
 				)
 			} else {
 				remedy = addCmd
+			}
+			if expiredName, expired := expiredEndOfSupportExclusion(cluster); expired {
+				remedy += fmt.Sprintf(
+					" (note: exclusion %s expired; if the cluster's current minor version has reached end of support, upgrade the minor version first)",
+					expiredName,
+				)
 			}
 		}
 		attrs := []any{
