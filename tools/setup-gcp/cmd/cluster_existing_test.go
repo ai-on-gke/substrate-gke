@@ -68,6 +68,7 @@ func syncedCluster() *containerpb.Cluster {
 		WorkloadIdentityConfig:     &containerpb.WorkloadIdentityConfig{WorkloadPool: "acme.svc.id.goog"},
 		EnableK8SBetaApis:          &containerpb.K8SBetaAPIConfig{EnabledApis: requiredBetaAPIs},
 		ManagedOpentelemetryConfig: &containerpb.ManagedOpenTelemetryConfig{Scope: containerpb.ManagedOpenTelemetryConfig_COLLECTION_AND_INSTRUMENTATION_COMPONENTS.Enum()},
+		ReleaseChannel:             &containerpb.ReleaseChannel{Channel: containerpb.ReleaseChannel_RAPID},
 		MaintenancePolicy: &containerpb.MaintenancePolicy{
 			Window: &containerpb.MaintenanceWindow{
 				MaintenanceExclusions: map[string]*containerpb.TimeWindow{
@@ -439,12 +440,16 @@ func TestBootstrapLeavesExistingNodeAutoUpgradeAlone(t *testing.T) {
 				out := logs.String()
 				for _, want := range []string{
 					"--add-maintenance-exclusion-name=" + noNodeUpgradesExclusionName,
+					"note=",
 					tc.name,
 					"upgrade the minor version first",
 				} {
 					if !strings.Contains(out, want) {
 						t.Errorf("expired EoS remedy missing %q:\n%s", want, out)
 					}
+				}
+				if strings.Contains(out, "(note:") {
+					t.Errorf("expired EoS note should be a separate log attribute, not appended inside remedy:\n%s", out)
 				}
 				hasRemove := strings.Contains(out, "--remove-maintenance-exclusion="+noNodeUpgradesExclusionName)
 				if hasRemove != tc.wantRemove {
@@ -524,6 +529,53 @@ func TestBootstrapLeavesExistingNodeAutoUpgradeAlone(t *testing.T) {
 		out := logs.String()
 		if !strings.Contains(out, "temporary_exclusion_ends="+freezeEnd.UTC().Format(time.RFC3339)) {
 			t.Errorf("expected temporary_exclusion_ends within clock skew:\n%s", out)
+		}
+	})
+
+	t.Run("existing no-channel cluster with auto-upgrade disabled on all pools stays quiet", func(t *testing.T) {
+		f := newFakeGCP(t)
+		cl := syncedCluster()
+		cl.ReleaseChannel = nil
+		cl.MaintenancePolicy = nil
+		for _, pool := range cl.NodePools {
+			pool.Management = noAutoUpgradeManagement()
+		}
+		f.cluster = cl
+		c := bootstrapConfig(t)
+		logs := captureLogs(t)
+
+		if err := createClusterIdempotent(context.Background(), &c); err != nil {
+			t.Fatal(err)
+		}
+		if calls := f.calls(); len(calls) != 0 {
+			t.Errorf("existing no-channel cluster got mutating calls %v, want none", calls)
+		}
+		if out := logs.String(); strings.Contains(out, autoUpgradeWarning) {
+			t.Errorf("no-channel cluster with auto-upgrade disabled warned unexpectedly:\n%s", out)
+		}
+	})
+
+	t.Run("regional no-channel cluster disables auto-upgrade on system pools created via CreateNodePool", func(t *testing.T) {
+		f := newFakeGCP(t)
+		f.zones = []string{"us-west1-c", "us-west1-a", "us-west1-b"}
+		c := bootstrapConfig(t)
+		c.ClusterLocation = "us-west1"
+		c.ReleaseChannel = "none"
+		c.SeparateSystemNodes = true
+		c.SystemInfraMachineType = "e2-standard-4"
+		c.PostgresMachineType = "e2-standard-4"
+
+		if err := createClusterIdempotent(context.Background(), &c); err != nil {
+			t.Fatal(err)
+		}
+		if len(f.nodePoolRequests) != 2 {
+			t.Fatalf("got %d regional system CreateNodePool requests, want 2", len(f.nodePoolRequests))
+		}
+		for _, req := range f.nodePoolRequests {
+			mgmt := req.GetNodePool().GetManagement()
+			if mgmt == nil || mgmt.GetAutoUpgrade() || !mgmt.GetAutoRepair() {
+				t.Errorf("regional system pool %q management = %+v, want {AutoUpgrade:false, AutoRepair:true}", req.GetNodePool().GetName(), mgmt)
+			}
 		}
 	})
 }

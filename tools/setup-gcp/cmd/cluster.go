@@ -175,7 +175,7 @@ func buildCreateClusterRequest(parent string, cfg *Config) *containerpb.CreateCl
 	channel := normalizedReleaseChannel(cfg)
 	var maintenancePolicy *containerpb.MaintenancePolicy
 	if !cfg.AllowNodeAutoUpgrade {
-		if channel == "none" {
+		if disablesNodePoolAutoUpgrade(cfg) {
 			workerPool.Management = noAutoUpgradeManagement()
 		} else {
 			maintenancePolicy = &containerpb.MaintenancePolicy{
@@ -676,6 +676,7 @@ func createClusterIdempotent(ctx context.Context, cfg *Config) error {
 
 	if offending := poolsAllowingAutoUpgrade(cluster); !cfg.AllowNodeAutoUpgrade && len(offending) > 0 {
 		var remedy string
+		var eosNote string
 		if clusterHasNoReleaseChannel(cluster) {
 			cmds := make([]string, 0, len(offending))
 			for _, pool := range offending {
@@ -700,8 +701,8 @@ func createClusterIdempotent(ctx context.Context, cfg *Config) error {
 				remedy = addCmd
 			}
 			if expiredName, expired := expiredEndOfSupportExclusion(cluster); expired {
-				remedy += fmt.Sprintf(
-					" (note: exclusion %s expired; if the cluster's current minor version has reached end of support, upgrade the minor version first)",
+				eosNote = fmt.Sprintf(
+					"exclusion %s expired; if the cluster's current minor version has reached end of support, upgrade the minor version first",
 					expiredName,
 				)
 			}
@@ -710,6 +711,9 @@ func createClusterIdempotent(ctx context.Context, cfg *Config) error {
 			slog.String("cluster", cfg.ClusterName),
 			slog.String("node_pools", strings.Join(offending, ",")),
 			slog.String("remedy", remedy),
+		}
+		if eosNote != "" {
+			attrs = append(attrs, slog.String("note", eosNote))
 		}
 		if end, ok := temporaryNodeExclusionEnd(cluster); ok {
 			attrs = append(attrs, slog.String("temporary_exclusion_ends", end.UTC().Format(time.RFC3339)))
