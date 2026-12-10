@@ -524,7 +524,7 @@ type filestoreScreen struct {
 func newFilestoreScreen(deps *Deps) *filestoreScreen {
 	scr := &filestoreScreen{
 		deps:           deps,
-		everChanged:    deps.Setup.FilestoreCSIFailed,
+		everChanged:    deps.Setup.FilestoreCSIDeployed || deps.Setup.FilestoreCSIFailed,
 		v11Unsupported: snapshot.TargetIsV11OrLater(deps.Builder, deps.Setup),
 	}
 	if scr.v11Unsupported {
@@ -537,6 +537,24 @@ func newFilestoreScreen(deps *Deps) *filestoreScreen {
 func (s *filestoreScreen) Init() tea.Cmd      { return nil }
 func (s *filestoreScreen) CapturesText() bool { return false }
 func (s *filestoreScreen) logComp() *execComp { return s.comp }
+
+func (s *filestoreScreen) Skip() tea.Cmd {
+	if s.comp != nil {
+		if s.comp.running() {
+			return nil
+		}
+		if s.comp.ok() {
+			s.everChanged = true
+			s.deps.Setup.FilestoreCSIDeployed, s.deps.Setup.FilestoreCSIFailed = true, false
+			return goNext
+		}
+		if s.comp.failed != nil {
+			s.deps.Setup.FilestoreCSIFailed = s.everChanged || !s.nothingChanged
+			return goNext
+		}
+	}
+	return goNext
+}
 
 func (s *filestoreScreen) Hints() []Hint {
 	if s.comp != nil {
@@ -572,7 +590,7 @@ func (s *filestoreScreen) Update(msg tea.Msg) tea.Cmd {
 			switch key.String() {
 			case "enter":
 				if s.comp.ok() {
-					s.everChanged = false
+					s.everChanged = true
 					s.deps.Setup.FilestoreCSIDeployed, s.deps.Setup.FilestoreCSIFailed = true, false
 					return goNext
 				}
@@ -635,7 +653,7 @@ func (s *filestoreScreen) View(w int) string {
 		b.WriteString(theme.Subtle.Render("Note: This will disable the managed Filestore CSI driver if enabled.") + "\n")
 	}
 	if s.v11Unsupported {
-		b.WriteString(theme.Warning.Width(max(w-2, 20)).Render("Substrate v1.1+ removed CSIDriverConfig in favor of CsiDriver, so this step is not yet supported on the v1.1 pin (tracked in #175). Skip is selected by default.") + "\n")
+		b.WriteString(theme.Warning.Width(max(w-2, 20)).Render("Substrate v1.1+ removed CSIDriverConfig in favor of CsiDriver, so this step is not yet supported on Substrate v1.1+ (tracked in #175). Skip is selected by default.") + "\n")
 	}
 	b.WriteString("\n")
 

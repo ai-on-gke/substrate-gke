@@ -1984,6 +1984,24 @@ func TestCheckUpgrade(t *testing.T) {
 			t.Errorf("CheckUpgrade(%s, %s) = %v, want ok=%v", tc.installed, tc.next, err, tc.ok)
 		}
 	}
+
+	// Pre-built v1.1+ trees enforce upstream upgradepolicy even when the
+	// target image tag is non-release (e.g. "latest" or missing "v" prefix).
+	for _, tc := range []struct {
+		installed, next string
+		enforceV11      bool
+		ok              bool
+	}{
+		{"v1.0.0", "1.1.0-rc.1", true, false},
+		{"v1.0.0", "latest", true, false},
+		{"v1.0.0", "v1.1.0-rc.1", true, true},
+		{"v1.0.0-rc.1", "v1.0.1", true, false},
+		{"v1.0.0", "latest", false, true},
+	} {
+		if err := CheckUpgradeForTarget(tc.installed, tc.next, tc.enforceV11); (err == nil) != tc.ok {
+			t.Errorf("CheckUpgradeForTarget(%s, %s, %v) = %v, want ok=%v", tc.installed, tc.next, tc.enforceV11, err, tc.ok)
+		}
+	}
 }
 
 // Only a build from source of a tree with the envoy-dataplane image runs

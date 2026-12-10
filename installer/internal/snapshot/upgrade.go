@@ -256,15 +256,24 @@ func versionIsV11OrLater(v string) (parsed, isV11 bool) {
 // For v1.1+ release targets, mirrors upstream ate-setup's upgradepolicy
 // (vX.Y.Z or vX.Y.Z-rc.N tags only, and installed >= v1.0.0).
 func CheckUpgrade(installed, next string) error {
+	return CheckUpgradeForTarget(installed, next, false)
+}
+
+// CheckUpgradeForTarget checks whether the runbook supports moving from
+// installed to next, additionally enforcing upstream v1.1+ upgradepolicy
+// tag rules when enforceV11Policy is true (e.g. a pre-built v1.1+ tree using a
+// non-release mirror tag such as "latest" or "1.1.0-rc.1").
+func CheckUpgradeForTarget(installed, next string, enforceV11Policy bool) error {
 	if installed == next {
 		return errors.New("the cluster already runs that version")
 	}
 	from, to := releaseVersion.FindStringSubmatch(installed), releaseVersion.FindStringSubmatch(next)
 	n := func(m []string, i int) int { v, _ := strconv.Atoi(m[i]); return v }
-	if to != nil && (n(to, 1) > 1 || (n(to, 1) == 1 && n(to, 2) >= 1)) {
+	v11Policy := enforceV11Policy || (to != nil && (n(to, 1) > 1 || (n(to, 1) == 1 && n(to, 2) >= 1)))
+	if v11Policy {
 		// From Substrate v1.1, ate-setup enforces cmd/ate-setup/internal/upgradepolicy:
 		// both source and target must be vX.Y.Z or vX.Y.Z-rc.N tags, and source >= v1.0.0.
-		if to[4] != "" && !rcPrerelease.MatchString(to[4]) {
+		if to == nil || (to[4] != "" && !rcPrerelease.MatchString(to[4])) {
 			return fmt.Errorf("from Substrate v1.1, target release %q must be a vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-rc.N tag", next)
 		}
 		if from == nil || (from[4] != "" && !rcPrerelease.MatchString(from[4])) {
@@ -279,7 +288,7 @@ func CheckUpgrade(installed, next string) error {
 	switch {
 	case older:
 		return fmt.Errorf("%s is older than the installed %s; the runbook's rollback covers going back", next, installed)
-	case n(to, 1) > 1 || (n(to, 1) == 1 && n(to, 2) >= 1):
+	case v11Policy:
 		if major == 0 || (major == 1 && minor == 0 && n(from, 3) == 0 && from[4] != "") {
 			return errors.New("from Substrate v1.1, upgrades require an installed release of v1.0.0 or later (pre-releases such as v1.0.0-rc.N need a reinstall)")
 		}
@@ -509,12 +518,28 @@ func versionWord(v string) string {
 	return ShellQuote(v)
 }
 
-// UpgradeNotes are what the hand-over line does not cover: a new shell, and
-// the version a rollback from source runs as.
+// FilestoreUpgradeWarning returns a warning when upgrading from pre-v1.1
+// Substrate to a v1.1+ target, because Substrate v1.1 removed CSIDriverConfig
+// in favor of CsiDriver (#175).
+func (b *Builder) FilestoreUpgradeWarning(st *state.Setup) string {
+	if !TargetIsV11OrLater(b, st) {
+		return ""
+	}
+	if parsed, v11 := versionIsV11OrLater(st.InstalledVersion); parsed && v11 {
+		return ""
+	}
+	return "Warning: if this cluster uses the v1.0.x Substrate Filestore CSI overlay, Substrate v1.1+ ignores leftover CSIDriverConfig objects and Filestore volumes will stop working until the v1.1 CsiDriver overlay lands (#175)."
+}
+
+// UpgradeNotes are what the hand-over line does not cover: a new shell, the
+// version a rollback from source runs as, and any v1.1+ Filestore warning.
 func (b *Builder) UpgradeNotes(st *state.Setup) []string {
 	notes := []string{"Run it again in any new shell before going on."}
 	if !st.Prebuilt() {
 		notes = append(notes, fmt.Sprintf("A rollback runs from %s/old: export VERSION=%s there first.", UpgradeHome, versionWord(st.InstalledVersion)))
+	}
+	if warn := b.FilestoreUpgradeWarning(st); warn != "" {
+		notes = append(notes, warn)
 	}
 	return notes
 }

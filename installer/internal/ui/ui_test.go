@@ -4610,6 +4610,61 @@ func TestFilestoreScreenDefaultsToSkipOnV11AndCleanPreCheckStop(t *testing.T) {
 	if !deps.Setup.FilestoreCSIFailed {
 		t.Fatal("skip after earlier mid-deploy failure + retry pre-check stop lost FilestoreCSIFailed")
 	}
+
+	// Re-entering after an earlier successful deploy: choosing Install resets
+	// FilestoreCSIDeployed, so hitting a pre-check stop and skipping must still
+	// record FilestoreCSIFailed rather than dropping the Filestore SA from cleanup.
+	deps.Setup.FilestoreCSIDeployed = true
+	deps.Setup.FilestoreCSIFailed = false
+	scrRedeploy := newFilestoreScreen(deps)
+	scrRedeploy.Update(key("1"))
+	scrRedeploy.Update(key("enter"))
+	scrRedeploy.Update(execEvMsg{owner: scrRedeploy.comp, ev: execx.Event{Line: snapshot.FilestoreNothingChangedLine, Stderr: true}})
+	scrRedeploy.Update(execEvMsg{owner: scrRedeploy.comp, ev: execx.Event{Done: true, Err: errors.New("transient kubectl error")}})
+	if scrRedeploy.Skip() == nil {
+		t.Fatal("Skip() after failed rerun should advance")
+	}
+	if !deps.Setup.FilestoreCSIFailed {
+		t.Fatal("skip after prior successful deploy + rerun pre-check stop lost FilestoreCSIFailed")
+	}
+
+	// /skip (via Skip()) must not skip while the deploy command is still running.
+	deps.Setup.FilestoreCSIDeployed = false
+	deps.Setup.FilestoreCSIFailed = false
+	scrRunning := newFilestoreScreen(deps)
+	scrRunning.Update(key("1"))
+	scrRunning.Update(key("enter"))
+	if scrRunning.Skip() != nil {
+		t.Fatal("Skip() must not advance while Filestore deploy is running")
+	}
+	scrRunning.comp.stop()
+
+	// Upgrade plan screen blocks non-release prebuilt tags on a v1.1+ tree and
+	// warns v1.0.x -> v1.1+ upgrades about the removed CSIDriverConfig CRD.
+	upDeps := &Deps{
+		Setup:      state.NewSetup(),
+		Runner:     execx.DryRun{Delay: time.Millisecond},
+		GCP:        &gcp.Client{DryRun: true},
+		Builder:    snapshot.NewBuilder(t.TempDir(), true),
+		UpgradeDir: t.TempDir(),
+	}
+	upDeps.Setup.ProjectID, upDeps.Setup.ClusterName, upDeps.Setup.Zone = "acme", "prod", "us-west1-c"
+	upDeps.Setup.InstalledVersion = "v1.0.0"
+	upDeps.Setup.InstalledCommit = strings.Repeat("a", 40)
+	upDeps.Setup.ImageRepo, upDeps.Setup.ImageTag = snapshot.ReleaseRepo, "latest"
+	blockedPlan := newUpgradePlanScreen(upDeps)
+	if blockedPlan.blocked == "" {
+		t.Fatal("expected prebuilt v1.1+ tree with tag \"latest\" to be blocked on upgrade plan screen")
+	}
+	upDeps.Setup.ImageTag = snapshot.ReleaseVersion
+	okPlan := newUpgradePlanScreen(upDeps)
+	if okPlan.blocked != "" {
+		t.Fatalf("unexpected block for v1.0.0 -> %s: %s", snapshot.ReleaseVersion, okPlan.blocked)
+	}
+	okPlan.Update(execEvMsg{owner: okPlan.fetch, ev: execx.Event{Done: true}})
+	if view := okPlan.View(120); !strings.Contains(view, "CSIDriverConfig") || !strings.Contains(view, "#175") {
+		t.Errorf("upgrade plan view for v1.0.0 -> v1.1+ missing Filestore warning:\n%s", view)
+	}
 }
 
 // The upgrade hand-over outgrew one panel line once it exported the
