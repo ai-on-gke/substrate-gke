@@ -340,11 +340,12 @@ func printSummary(app *ui.App, deps *ui.Deps, cleaned bool) {
 	section("Teardown, when you're done")
 	note("Delete the Substrate control plane, keeping the cluster:")
 	command(teardown)
+	deleteRepo := st.CreatedCurrentArtifactRepository()
 	if !st.ClusterIsNew {
 		// A cluster the user brought: the install created no cluster or
 		// node pool on it, so nothing printed here may delete it. Both
 		// other cleanups do, together with every workload on it.
-		note(snapshot.KeepClusterLead(st.ClusterName, st.CreatesArtifactRepository())...)
+		note(snapshot.KeepClusterLead(st.ClusterName, deleteRepo)...)
 		command(b.CleanupCommand(st, snapshot.CleanupKeepCluster))
 		note("This install did not create cluster "+st.ClusterName+", so no command here deletes it.",
 			"The dashboards and the shared service accounts stay; see \"Tearing down\" in the README.")
@@ -356,11 +357,29 @@ func printSummary(app *ui.App, deps *ui.Deps, cleaned bool) {
 		note("Or delete the install from GCP, one of two ways:")
 		// A Filestore run that failed may still have created the account
 		// and its project role (#143), so it is named for a failed run too.
-		clusterScoped, complete := snapshot.CleanupLeads(st.ClusterName, st.CreatesArtifactRepository(), st.FilestoreCSIDeployed || st.FilestoreCSIFailed)
+		clusterScoped, complete := snapshot.CleanupLeads(st.ClusterName, deleteRepo, st.FilestoreCSIDeployed || st.FilestoreCSIFailed)
 		note(clusterScoped...)
 		command(b.CleanupCommand(st, snapshot.CleanupClusterScoped))
 		note(complete...)
 		command(b.CleanupCommand(st, snapshot.CleanupComplete))
+	}
+	if st.CreatesArtifactRepository() && !deleteRepo {
+		flag := "--delete-repository"
+		if st.RepositoryName() != "ate-images" {
+			flag = "--repository " + snapshot.ShellQuote(st.RepositoryName()) + " --delete-repository"
+		}
+		if st.SawExistingArtifactRepository() {
+			note("Artifact Registry repository " + st.RepositoryName() + " was already present (either pre-existing or created by an earlier run), so it is kept; add " + flag + " to cleanup-gcp if nothing else uses it.")
+		} else {
+			note("Artifact Registry repository " + st.RepositoryName() + " is kept (could not confirm whether this run created it); add " + flag + " to cleanup-gcp if nothing else uses it.")
+		}
+	}
+	if other := st.OtherCreatedArtifactRepositories(); len(other) > 0 {
+		note("Earlier in this run, bootstrap also created Artifact Registry repository(s) not covered by the cleanup above; delete them if nothing else uses them:")
+		for _, repo := range other {
+			command(fmt.Sprintf("gcloud artifacts repositories delete %s --location=%s --project=%s",
+				snapshot.ShellQuote(repo.Name), snapshot.ShellQuote(repo.Region), snapshot.ShellQuote(repo.Project)))
+		}
 	}
 
 	// The wizard's "Next steps" panel vanishes with the alt screen, so a demo

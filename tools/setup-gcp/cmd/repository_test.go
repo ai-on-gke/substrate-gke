@@ -15,16 +15,19 @@
 package cmd
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"strings"
 	"testing"
+	"time"
 
 	artifactregistry "google.golang.org/api/artifactregistry/v1"
 	"google.golang.org/api/option"
@@ -78,24 +81,46 @@ func TestEnsureArtifactRepository(t *testing.T) {
 	pending := response{"GET", operationPath, 200, `{"name":"` + operationName + `"}`}
 	done := response{"GET", operationPath, 200, `{"name":"` + operationName + `","done":true}`}
 
+	prevPoll, prevConflict := repositoryPollInterval, repositoryConflictWait
+	repositoryPollInterval = time.Millisecond
+	repositoryConflictWait = 200 * time.Millisecond
+	t.Cleanup(func() {
+		repositoryPollInterval = prevPoll
+		repositoryConflictWait = prevConflict
+	})
+
 	for _, tc := range []struct {
-		name      string
-		responses []response
-		wantErr   string
+		name         string
+		responses    []response
+		wantErr      string
+		wantLog      string
+		wantAttempt  bool
+		wantAccepted bool
+		wantFailed   bool
 	}{
-		{"existing repository", []response{get}, ""},
-		{"create and wait", []response{notFound, create, pending, done, get}, ""},
-		{"immediate completion", []response{notFound, {"POST", create.path, 200, `{"done":true}`}, get}, ""},
-		{"wrong format", []response{{"GET", repoPath, 200, `{"format":"MAVEN"}`}}, "want DOCKER"},
-		{"remote repository", []response{{"GET", repoPath, 200, `{"format":"DOCKER","mode":"REMOTE_REPOSITORY"}`}}, "want STANDARD_REPOSITORY"},
-		{"lookup denied", []response{{"GET", repoPath, 403, `{"error":{"code":403,"message":"lookup denied"}}`}}, "lookup denied"},
-		{"create denied", []response{notFound, {"POST", create.path, 403, `{"error":{"code":403,"message":"create denied"}}`}}, "create denied"},
-		{"concurrent create", []response{notFound, {"POST", create.path, 409, `{"error":{"code":409,"message":"already exists"}}`}, get}, ""},
-		{"operation failed", []response{notFound, create, {"GET", operationPath, 200, `{"done":true,"error":{"code":7,"message":"operation denied"}}`}}, "operation denied"},
-		{"poll failed", []response{notFound, create, {"GET", operationPath, 403, `{"error":{"code":403,"message":"poll denied"}}`}}, "poll denied"},
-		{"malformed operation", []response{notFound, {"POST", create.path, 200, `{}`}}, "without a name"},
+		{"existing repository", []response{get}, "", "Artifact Registry repository already exists", false, false, false},
+		{"create and wait", []response{notFound, create, pending, done, get}, "", "Created Artifact Registry repository", true, true, false},
+		{"immediate completion", []response{notFound, {"POST", create.path, 200, `{"done":true}`}, get}, "", "Created Artifact Registry repository", true, true, false},
+		{"created then follow-up get failed", []response{notFound, create, done, {"GET", repoPath, 500, `{"error":{"code":500,"message":"transient"}}`}}, "transient", "Created Artifact Registry repository", true, true, false},
+		{"wrong format", []response{{"GET", repoPath, 200, `{"format":"MAVEN"}`}}, "want DOCKER", "", false, false, false},
+		{"remote repository", []response{{"GET", repoPath, 200, `{"format":"DOCKER","mode":"REMOTE_REPOSITORY"}`}}, "want STANDARD_REPOSITORY", "", false, false, false},
+		{"lookup denied", []response{{"GET", repoPath, 403, `{"error":{"code":403,"message":"lookup denied"}}`}}, "lookup denied", "", false, false, false},
+		{"create denied", []response{notFound, {"POST", create.path, 403, `{"error":{"code":403,"message":"create denied"}}`}}, "create denied", "", true, false, true},
+		{"create timeout 408", []response{notFound, {"POST", create.path, 408, `{"error":{"code":408,"message":"request timeout"}}`}}, "request timeout", "", true, false, false},
+		{"create server error", []response{notFound, {"POST", create.path, 503, `{"error":{"code":503,"message":"unavailable"}}`}}, "unavailable", "", true, false, false},
+		{"concurrent create", []response{notFound, {"POST", create.path, 409, `{"error":{"code":409,"message":"already exists"}}`}, get}, "", "Artifact Registry repository already exists", true, false, false},
+		{"concurrent create still finishing", []response{notFound, {"POST", create.path, 409, `{"error":{"code":409,"message":"already exists"}}`}, notFound, get}, "", "Artifact Registry repository already exists", true, false, false},
+		{"operation already exists", []response{notFound, create, {"GET", operationPath, 200, `{"done":true,"error":{"code":6,"message":"already exists"}}`}, get}, "", "Artifact Registry repository already exists", true, true, true},
+		{"operation failed", []response{notFound, create, {"GET", operationPath, 200, `{"done":true,"error":{"code":7,"message":"operation denied"}}`}}, "operation denied", "", true, true, true},
+		{"poll failed", []response{notFound, create, {"GET", operationPath, 403, `{"error":{"code":403,"message":"poll denied"}}`}}, "poll denied", "", true, true, false},
+		{"malformed operation", []response{notFound, {"POST", create.path, 200, `{}`}}, "without a name", "", true, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			prev := slog.Default()
+			slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+			t.Cleanup(func() { slog.SetDefault(prev) })
+
 			var calls []string
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				index := len(calls)
@@ -140,6 +165,30 @@ func TestEnsureArtifactRepository(t *testing.T) {
 			}
 			if len(calls) != len(tc.responses) {
 				t.Errorf("got %d requests, want %d: %v", len(calls), len(tc.responses), calls)
+			}
+			const attemptMarker = "Requesting Artifact Registry repository creation"
+			const acceptedMarker = "Accepted Artifact Registry repository creation"
+			const failedMarker = "Artifact Registry repository creation failed"
+			const createdMarker = "Created Artifact Registry repository"
+			const existingMarker = "Artifact Registry repository already exists"
+			gotLogs := logs.String()
+			if tc.wantAttempt != strings.Contains(gotLogs, attemptMarker) {
+				t.Errorf("attempt marker presence = %v, want %v in %q", strings.Contains(gotLogs, attemptMarker), tc.wantAttempt, gotLogs)
+			}
+			if tc.wantAccepted != strings.Contains(gotLogs, acceptedMarker) {
+				t.Errorf("accepted marker presence = %v, want %v in %q", strings.Contains(gotLogs, acceptedMarker), tc.wantAccepted, gotLogs)
+			}
+			if tc.wantFailed != strings.Contains(gotLogs, failedMarker) {
+				t.Errorf("failed marker presence = %v, want %v in %q", strings.Contains(gotLogs, failedMarker), tc.wantFailed, gotLogs)
+			}
+			if tc.wantLog != "" && !strings.Contains(gotLogs, tc.wantLog) {
+				t.Errorf("logs = %q, want %q", gotLogs, tc.wantLog)
+			}
+			if tc.wantLog != createdMarker && strings.Contains(gotLogs, createdMarker) {
+				t.Errorf("logs unexpectedly contain %q: %q", createdMarker, gotLogs)
+			}
+			if tc.wantLog != existingMarker && strings.Contains(gotLogs, existingMarker) {
+				t.Errorf("logs unexpectedly contain %q: %q", existingMarker, gotLogs)
 			}
 		})
 	}

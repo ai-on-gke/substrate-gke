@@ -37,10 +37,11 @@ import (
 // ─── Provision GCP resources ───────────────────────────────────────────────
 
 type provisionScreen struct {
-	deps           *Deps
-	comp           *execComp
-	checkingDocker bool
-	dockerError    string
+	deps             *Deps
+	comp             *execComp
+	checkingDocker   bool
+	dockerError      string
+	bootstrapStarted bool
 }
 
 type provisionDockerMsg struct {
@@ -55,8 +56,18 @@ func newProvisionScreen(deps *Deps) *provisionScreen {
 	}
 }
 
+func (s *provisionScreen) setArtifactRepositoryLabel(label string) {
+	for i := range s.comp.items {
+		if s.comp.items[i].Label == steps.ArtifactRepositoryCreateLabel || s.comp.items[i].Label == steps.ArtifactRepositoryExistingLabel {
+			s.comp.items[i].Label = label
+		}
+	}
+}
+
 func (s *provisionScreen) Init() tea.Cmd {
 	s.dockerError = ""
+	s.bootstrapStarted = false
+	s.setArtifactRepositoryLabel(steps.ArtifactRepositoryCreateLabel)
 	st := s.deps.Setup
 	if s.deps.DryRun || !st.CreatesArtifactRepository() || !s.deps.Builder.BuildsWithDocker(st) {
 		return s.comp.start()
@@ -75,6 +86,12 @@ func (s *provisionScreen) Init() tea.Cmd {
 }
 func (s *provisionScreen) CapturesText() bool { return false }
 func (s *provisionScreen) logComp() *execComp { return s.comp }
+func (s *provisionScreen) Stop() {
+	if s.comp.running() && s.bootstrapStarted {
+		s.deps.Setup.MarkArtifactRepositoryInterrupted()
+	}
+	s.comp.stop()
+}
 
 func (s *provisionScreen) Hints() []Hint {
 	switch {
@@ -106,6 +123,36 @@ func (s *provisionScreen) Update(msg tea.Msg) tea.Cmd {
 		}
 		return nil
 	}
+	if m, ok := msg.(execEvMsg); ok && m.owner == s.comp {
+		if m.ev.Done {
+			s.deps.Setup.FinalizeArtifactRepositoryAttempt()
+		} else {
+			if strings.Contains(m.ev.Line, "Step ") {
+				s.bootstrapStarted = true
+			}
+			switch {
+			case strings.Contains(m.ev.Line, snapshot.ArtifactRepositoryCreateAttemptLine):
+				s.deps.Setup.MarkArtifactRepositoryCreateAttempted()
+			case strings.Contains(m.ev.Line, snapshot.ArtifactRepositoryCreateAcceptedLine):
+				s.deps.Setup.MarkArtifactRepositoryCreateAccepted()
+				s.setArtifactRepositoryLabel(steps.ArtifactRepositoryCreateLabel)
+			case strings.Contains(m.ev.Line, snapshot.ArtifactRepositoryCreateFailedLine):
+				s.deps.Setup.MarkArtifactRepositoryCreateFailed()
+			case strings.Contains(m.ev.Line, snapshot.ArtifactRepositoryCreatedLine):
+				s.deps.Setup.MarkArtifactRepositoryCreated()
+				s.setArtifactRepositoryLabel(steps.ArtifactRepositoryCreateLabel)
+			case strings.Contains(m.ev.Line, snapshot.ArtifactRepositoryExistingLine):
+				// If an earlier attempt in this same run confirmed it created
+				// the current target repository, keep it recorded as created;
+				// if an earlier attempt or accepted LRO never completed, treat
+				// it as unconfirmed rather than pre-existing.
+				s.deps.Setup.MarkArtifactRepositoryExisting()
+				if s.deps.Setup.SawExistingArtifactRepository() {
+					s.setArtifactRepositoryLabel(steps.ArtifactRepositoryExistingLabel)
+				}
+			}
+		}
+	}
 	if cmd, handled := s.comp.update(msg); handled {
 		return cmd
 	}
@@ -120,6 +167,8 @@ func (s *provisionScreen) Update(msg tea.Msg) tea.Cmd {
 				return s.Init()
 			}
 			if s.comp.failed != nil {
+				s.bootstrapStarted = false
+				s.setArtifactRepositoryLabel(steps.ArtifactRepositoryCreateLabel)
 				return s.comp.restart()
 			}
 		case "b", "esc":

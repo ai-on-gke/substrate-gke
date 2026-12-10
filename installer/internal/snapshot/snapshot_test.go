@@ -2089,6 +2089,12 @@ func TestArtifactRegistryBootstrap(t *testing.T) {
 			if slices.Contains(spec.SimLines, "Step 2/10: Creating Artifact Registry repository...") != tc.create || !slices.Contains(spec.SimLines, fmt.Sprintf("Step %d/%d: Creating Monitoring Dashboards...", steps, steps)) {
 				t.Errorf("unexpected bootstrap output: %v", spec.SimLines)
 			}
+			if slices.Contains(spec.SimLines, ArtifactRepositoryCreatedLine) {
+				t.Errorf("dry-run bootstrap sim lines must stay conservative and omit created marker: %v", spec.SimLines)
+			}
+			if tc.create {
+				st.MarkArtifactRepositoryCreated()
+			}
 			if strings.Contains(b.CleanupCommand(st, CleanupComplete), "--delete-repository") != tc.create {
 				t.Errorf("cleanup does not match repository creation: %s", b.CleanupCommand(st, CleanupComplete))
 			}
@@ -2098,17 +2104,27 @@ func TestArtifactRegistryBootstrap(t *testing.T) {
 
 func TestCleanupCommandRepositoryOptions(t *testing.T) {
 	b := NewBuilder(t.TempDir(), true)
-	for _, tc := range []struct{ name, repository, registry, imageRepo, suffix string }{
-		{"default repository", "", "", "", " --delete-repository"},
-		{"explicit default", "ate-images", "", "", " --delete-repository"},
-		{"custom repository", "build-images", "", "", " --repository 'build-images' --delete-repository"},
-		{"custom registry", "build-images", "registry.example.com/shared", "", ""},
-		{"prebuilt images", "build-images", "", testImageRepo, ""},
+	for _, tc := range []struct {
+		name, repository, registry, imageRepo string
+		created                               bool
+		suffix                                string
+	}{
+		{"default repository created", "", "", "", true, " --delete-repository"},
+		{"default repository existing", "", "", "", false, ""},
+		{"explicit default created", "ate-images", "", "", true, " --delete-repository"},
+		{"explicit default existing", "ate-images", "", "", false, ""},
+		{"custom repository created", "build-images", "", "", true, " --repository 'build-images' --delete-repository"},
+		{"custom repository existing", "build-images", "", "", false, ""},
+		{"custom registry", "build-images", "registry.example.com/shared", "", true, ""},
+		{"prebuilt images", "build-images", "", testImageRepo, true, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			st := testSetup(t)
 			st.Zone = "europe-west4-a"
 			st.ArtifactRegistryRepository, st.KoDockerRepo, st.ImageRepo = tc.repository, tc.registry, tc.imageRepo
+			if tc.created {
+				st.MarkArtifactRepositoryCreated()
+			}
 			base := CleanupCommand(st.ProjectID, st.ClusterName, st.Zone, st.BucketName, CleanupComplete)
 			if got, want := b.CleanupCommand(st, CleanupComplete), base+tc.suffix; got != want {
 				t.Errorf("cleanup = %q, want %q", got, want)
@@ -2122,6 +2138,30 @@ func TestCleanupCommandRepositoryOptions(t *testing.T) {
 				t.Errorf("keep-cluster cleanup = %q, want %q", got, want)
 			}
 		})
+	}
+}
+
+// Guard the cross-module log contract between tools/setup-gcp and installer (#166).
+func TestArtifactRepositoryLogMarkersMatchSetupGCP(t *testing.T) {
+	path := filepath.Join("..", "..", "..", "tools", "setup-gcp", "cmd", "repository.go")
+	src, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		t.Skip("sibling tools/setup-gcp checkout not present")
+	}
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	for _, marker := range []string{
+		ArtifactRepositoryCreateAttemptLine,
+		ArtifactRepositoryCreateAcceptedLine,
+		ArtifactRepositoryCreateFailedLine,
+		ArtifactRepositoryCreatedLine,
+		ArtifactRepositoryExistingLine,
+	} {
+		want := `slog.Info("` + marker + `"`
+		if !strings.Contains(string(src), want) {
+			t.Errorf("%s does not contain %s", path, want)
+		}
 	}
 }
 

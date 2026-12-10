@@ -579,9 +579,11 @@ func (b *Builder) FetchLabel() string {
 // install, at the given scope (see CleanupScope): the exit summary offers
 // --keep-cluster alone for a cluster the install did not create, and the
 // cluster-scoped and complete forms for one it did (see CleanupLeads).
+// --delete-repository is added only when this run created the repository, not
+// when it already existed (#166).
 func (b *Builder) CleanupCommand(st *state.Setup, scope CleanupScope) string {
 	command := CleanupCommand(st.ProjectID, st.ClusterName, st.Zone, st.BucketName, scope)
-	if st.CreatesArtifactRepository() {
+	if st.CreatedCurrentArtifactRepository() {
 		if st.RepositoryName() != "ate-images" {
 			command += " --repository " + ShellQuote(st.RepositoryName())
 		}
@@ -963,6 +965,20 @@ func (b *Builder) fetchSimLines() []string {
 	return []string{CachedLine + shorten(b.commit)}
 }
 
+// ArtifactRepositoryCreateAttemptLine, ArtifactRepositoryCreateAcceptedLine,
+// ArtifactRepositoryCreateFailedLine, ArtifactRepositoryCreatedLine and
+// ArtifactRepositoryExistingLine are the messages setup-gcp logs when ensuring
+// the Artifact Registry repository: bootstrap reads them to record whether
+// this run created the repository, reused one that was already present, or
+// cannot confirm its origin (#166).
+const (
+	ArtifactRepositoryCreateAttemptLine  = "Requesting Artifact Registry repository creation"
+	ArtifactRepositoryCreateAcceptedLine = "Accepted Artifact Registry repository creation"
+	ArtifactRepositoryCreateFailedLine   = "Artifact Registry repository creation failed"
+	ArtifactRepositoryCreatedLine        = "Created Artifact Registry repository"
+	ArtifactRepositoryExistingLine       = "Artifact Registry repository already exists"
+)
+
 // Bootstrap provisions GCP resources through this repository's setup-gcp,
 // after fetching the selected Substrate checkout.
 func (b *Builder) Bootstrap(st *state.Setup) execx.Spec {
@@ -983,6 +999,9 @@ func (b *Builder) Bootstrap(st *state.Setup) execx.Spec {
 	lines := b.fetchSimLines()
 	for i, phase := range phases {
 		lines = append(lines, fmt.Sprintf("Step %d/%d: %s", i+1, len(phases), phase))
+		// Dry runs intentionally omit ArtifactRepositoryCreatedLine so the
+		// simulated exit summary stays conservative and does not emit
+		// --delete-repository for a repository that may already exist (#166).
 	}
 	run := "go -C " + ShellQuote(b.SetupGCP) + " run . bootstrap"
 	env := b.env(st)

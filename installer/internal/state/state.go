@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -337,6 +338,13 @@ type Setup struct {
 	BucketName                 string
 	KoDockerRepo               string
 	ArtifactRegistryRepository string
+	// artifactRepositories records BuildRepository() targets observed during
+	// this run's bootstrap (#166). Keying by target preserves creation status
+	// across retries while ensuring switching to a different project, region,
+	// or repository name never inherits --delete-repository, and tracking
+	// attempt/accepted/failed/existing states separately keeps origin accurate
+	// across dropped Create calls, failed LROs, and retries.
+	artifactRepositories map[string]artifactRepoRecord
 
 	// FilestoreCSIDeployed records that the optional Filestore step
 	// installed the driver; FilestoreCSIFailed that it was run, failed, and
@@ -436,6 +444,207 @@ func (s *Setup) Prebuilt() bool { return s.ImageRepo != "" }
 // CreatesArtifactRepository reports whether this install provisions its build repository.
 func (s *Setup) CreatesArtifactRepository() bool {
 	return !s.Prebuilt() && s.KoDockerRepo == ""
+}
+
+// ArtifactRepositoryTarget identifies an Artifact Registry Docker repository
+// targeted by bootstrap.
+type ArtifactRepositoryTarget struct {
+	Project string
+	Region  string
+	Name    string
+}
+
+// Repository returns the Docker registry path (<region>-docker.pkg.dev/<project>/<name>).
+func (t ArtifactRepositoryTarget) Repository() string {
+	return t.Region + "-docker.pkg.dev/" + t.Project + "/" + t.Name
+}
+
+type artifactRepoStatus int
+
+const (
+	artifactRepoUnknown artifactRepoStatus = iota
+	artifactRepoExisting
+	artifactRepoAttempted
+	artifactRepoUnconfirmed
+	artifactRepoAccepted
+	artifactRepoCreated
+)
+
+type artifactRepoRecord struct {
+	target          ArtifactRepositoryTarget
+	status          artifactRepoStatus
+	everUnconfirmed bool
+}
+
+func (s *Setup) currentArtifactRepositoryTarget() ArtifactRepositoryTarget {
+	return ArtifactRepositoryTarget{
+		Project: s.ProjectID,
+		Region:  s.Region(),
+		Name:    s.RepositoryName(),
+	}
+}
+
+func (s *Setup) setArtifactRepositoryStatus(status artifactRepoStatus) {
+	if s.artifactRepositories == nil {
+		s.artifactRepositories = make(map[string]artifactRepoRecord)
+	}
+	key := s.BuildRepository()
+	everUnconfirmed := s.artifactRepositories[key].everUnconfirmed || status == artifactRepoUnconfirmed
+	if status == artifactRepoCreated {
+		everUnconfirmed = false
+	}
+	s.artifactRepositories[key] = artifactRepoRecord{
+		target:          s.currentArtifactRepositoryTarget(),
+		status:          status,
+		everUnconfirmed: everUnconfirmed,
+	}
+}
+
+// MarkArtifactRepositoryCreateAttempted records that bootstrap is about to
+// send a Create request for the current target Artifact Registry repository.
+func (s *Setup) MarkArtifactRepositoryCreateAttempted() {
+	if !s.CreatesArtifactRepository() {
+		return
+	}
+	switch s.artifactRepositories[s.BuildRepository()].status {
+	case artifactRepoUnconfirmed, artifactRepoAccepted, artifactRepoCreated:
+		return
+	}
+	s.setArtifactRepositoryStatus(artifactRepoAttempted)
+}
+
+// MarkArtifactRepositoryCreateAccepted records that Artifact Registry accepted
+// a Create request for the current target repository (tentative until the LRO
+// completes with Created or reports a terminal failure).
+func (s *Setup) MarkArtifactRepositoryCreateAccepted() {
+	if !s.CreatesArtifactRepository() {
+		return
+	}
+	if s.artifactRepositories[s.BuildRepository()].status == artifactRepoCreated {
+		return
+	}
+	s.setArtifactRepositoryStatus(artifactRepoAccepted)
+}
+
+// MarkArtifactRepositoryCreateFailed clears tentative attempt/accepted state
+// when the server explicitly rejects Create with a 4xx error or the creation
+// LRO reports a terminal failure. If an earlier attempt for this target was
+// already unconfirmed, it falls back to Unconfirmed instead of deleting so a
+// later "already exists" does not claim the repository was pre-existing.
+func (s *Setup) MarkArtifactRepositoryCreateFailed() {
+	if !s.CreatesArtifactRepository() {
+		return
+	}
+	key := s.BuildRepository()
+	rec := s.artifactRepositories[key]
+	switch rec.status {
+	case artifactRepoAttempted, artifactRepoAccepted:
+		if rec.everUnconfirmed {
+			s.setArtifactRepositoryStatus(artifactRepoUnconfirmed)
+		} else {
+			delete(s.artifactRepositories, key)
+		}
+	}
+}
+
+// MarkArtifactRepositoryCreated records that this run's bootstrap confirmed it
+// created the Artifact Registry repository targeted by the current setup
+// choices.
+func (s *Setup) MarkArtifactRepositoryCreated() {
+	if !s.CreatesArtifactRepository() {
+		return
+	}
+	s.setArtifactRepositoryStatus(artifactRepoCreated)
+}
+
+// CreatedCurrentArtifactRepository reports whether this run confirmed it
+// created the Artifact Registry repository targeted by the current setup
+// choices.
+func (s *Setup) CreatedCurrentArtifactRepository() bool {
+	return s.CreatesArtifactRepository() && s.artifactRepositories[s.BuildRepository()].status == artifactRepoCreated
+}
+
+// MarkArtifactRepositoryExisting records that bootstrap found the current
+// target Artifact Registry repository already present. A repository this run
+// already confirmed it created stays created; an earlier unconfirmed or
+// accepted-but-unfinished attempt downgrades to unconfirmed so cleanup neither
+// emits --delete-repository nor claims the repository predates this run. A
+// first-attempt 409 (Attempted in the current attempt with no prior
+// unconfirmed attempt) still records Existing.
+func (s *Setup) MarkArtifactRepositoryExisting() {
+	if !s.CreatesArtifactRepository() {
+		return
+	}
+	switch s.artifactRepositories[s.BuildRepository()].status {
+	case artifactRepoCreated:
+		return
+	case artifactRepoAccepted, artifactRepoUnconfirmed:
+		s.setArtifactRepositoryStatus(artifactRepoUnconfirmed)
+	default:
+		s.setArtifactRepositoryStatus(artifactRepoExisting)
+	}
+}
+
+// FinalizeArtifactRepositoryAttempt closes out an ended bootstrap attempt: any
+// in-flight Attempted or Accepted state that never reached Created, Existing,
+// or Failed becomes Unconfirmed so a retry does not treat the repository as
+// pre-existing or confirmed created.
+func (s *Setup) FinalizeArtifactRepositoryAttempt() {
+	if !s.CreatesArtifactRepository() {
+		return
+	}
+	switch s.artifactRepositories[s.BuildRepository()].status {
+	case artifactRepoAttempted, artifactRepoAccepted:
+		s.setArtifactRepositoryStatus(artifactRepoUnconfirmed)
+	}
+}
+
+// MarkArtifactRepositoryInterrupted records that bootstrap was left running
+// (for example via /back) before repository creation was confirmed. Because
+// the orphaned child process may still create the repository, Unknown,
+// Attempted, and Accepted states become Unconfirmed while confirmed Created
+// and Existing states are preserved.
+func (s *Setup) MarkArtifactRepositoryInterrupted() {
+	if !s.CreatesArtifactRepository() {
+		return
+	}
+	switch s.artifactRepositories[s.BuildRepository()].status {
+	case artifactRepoCreated, artifactRepoExisting, artifactRepoUnconfirmed:
+		return
+	default:
+		s.setArtifactRepositoryStatus(artifactRepoUnconfirmed)
+	}
+}
+
+// SawExistingArtifactRepository reports whether bootstrap explicitly observed
+// the current target Artifact Registry repository as already present (as
+// opposed to unconfirmed or neither marker seen).
+func (s *Setup) SawExistingArtifactRepository() bool {
+	return s.CreatesArtifactRepository() && s.artifactRepositories[s.BuildRepository()].status == artifactRepoExisting
+}
+
+// OtherCreatedArtifactRepositories returns any Artifact Registry repositories
+// confirmed created earlier in this run for a different project, region, or
+// repository name than the final target, sorted alphabetically by repository
+// path.
+func (s *Setup) OtherCreatedArtifactRepositories() []ArtifactRepositoryTarget {
+	if len(s.artifactRepositories) == 0 {
+		return nil
+	}
+	current := ""
+	if s.CreatesArtifactRepository() {
+		current = s.BuildRepository()
+	}
+	var other []ArtifactRepositoryTarget
+	for key, rec := range s.artifactRepositories {
+		if key != current && rec.status == artifactRepoCreated {
+			other = append(other, rec.target)
+		}
+	}
+	slices.SortFunc(other, func(a, b ArtifactRepositoryTarget) int {
+		return strings.Compare(a.Repository(), b.Repository())
+	})
+	return other
 }
 
 // BuildRepository resolves the image destination for this install.
