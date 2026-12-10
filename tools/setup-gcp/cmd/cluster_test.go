@@ -16,6 +16,7 @@ package cmd
 
 import (
 	"maps"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -1318,7 +1319,9 @@ func TestPoolsAllowingAutoUpgrade(t *testing.T) {
 }
 
 func TestAllowNodeAutoUpgradeFlagDefaults(t *testing.T) {
-	want := strconv.FormatBool(getEnv("ALLOW_NODE_AUTO_UPGRADE", false))
+	if _, set := os.LookupEnv("ALLOW_NODE_AUTO_UPGRADE"); set {
+		t.Skip("ALLOW_NODE_AUTO_UPGRADE is set in the environment; flag defaults depend on it")
+	}
 	for _, cmd := range []struct {
 		name string
 		flag string
@@ -1326,8 +1329,8 @@ func TestAllowNodeAutoUpgradeFlagDefaults(t *testing.T) {
 		{"create cluster", clusterCmd.Flags().Lookup("allow-node-auto-upgrade").DefValue},
 		{"bootstrap", bootstrapCmd.Flags().Lookup("allow-node-auto-upgrade").DefValue},
 	} {
-		if cmd.flag != want {
-			t.Errorf("%s --allow-node-auto-upgrade default = %q, want %q", cmd.name, cmd.flag, want)
+		if cmd.flag != "false" {
+			t.Errorf("%s --allow-node-auto-upgrade default = %q, want %q", cmd.name, cmd.flag, "false")
 		}
 	}
 }

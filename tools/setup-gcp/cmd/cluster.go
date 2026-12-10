@@ -326,6 +326,50 @@ func expiredEndOfSupportExclusion(cluster *containerpb.Cluster) (string, bool) {
 	return "", false
 }
 
+// endOfSupportWarningWindow is how far in advance setup-gcp warns when an
+// active UNTIL_END_OF_SUPPORT exclusion's GKE-populated EndTime is approaching.
+const endOfSupportWarningWindow = 30 * 24 * time.Hour
+
+// expiringEndOfSupportExclusion returns the soonest active
+// NO_MINOR_OR_NODE_UPGRADES / UNTIL_END_OF_SUPPORT exclusion whose
+// GKE-populated EndTime falls within endOfSupportWarningWindow.
+func expiringEndOfSupportExclusion(cluster *containerpb.Cluster) (string, time.Time, bool) {
+	now := nowUTC()
+	cutoff := now.Add(endOfSupportWarningWindow)
+	exclusions := cluster.GetMaintenancePolicy().GetWindow().GetMaintenanceExclusions()
+	names := make([]string, 0, len(exclusions))
+	for name := range exclusions {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	var bestName string
+	var bestEnd time.Time
+	for _, name := range names {
+		w := exclusions[name]
+		opts := w.GetMaintenanceExclusionOptions()
+		if opts.GetScope() != containerpb.MaintenanceExclusionOptions_NO_MINOR_OR_NODE_UPGRADES ||
+			opts.GetEndTimeBehavior() != containerpb.MaintenanceExclusionOptions_UNTIL_END_OF_SUPPORT {
+			continue
+		}
+		if start := w.GetStartTime(); start != nil && start.AsTime().After(now.Add(exclusionClockSkew)) {
+			continue
+		}
+		end := w.GetEndTime()
+		if end == nil {
+			continue
+		}
+		endTime := end.AsTime()
+		if !endTime.After(now) || endTime.After(cutoff) {
+			continue
+		}
+		if bestEnd.IsZero() || endTime.Before(bestEnd) {
+			bestName = name
+			bestEnd = endTime
+		}
+	}
+	return bestName, bestEnd, !bestEnd.IsZero()
+}
+
 // temporaryNodeExclusionEnd returns the latest end time of any active
 // fixed-end exclusion covering node upgrades, so the warning can mention when
 // the temporary freeze lapses.
@@ -342,7 +386,7 @@ func temporaryNodeExclusionEnd(cluster *containerpb.Cluster) (time.Time, bool) {
 		if opts.GetEndTimeBehavior() == containerpb.MaintenanceExclusionOptions_UNTIL_END_OF_SUPPORT {
 			continue
 		}
-		if start := w.GetStartTime(); start != nil && start.AsTime().After(now) {
+		if start := w.GetStartTime(); start != nil && start.AsTime().After(now.Add(exclusionClockSkew)) {
 			continue
 		}
 		if end := w.GetEndTime(); end != nil && end.AsTime().After(now) && end.AsTime().After(latest) {
@@ -668,6 +712,15 @@ func createClusterIdempotent(ctx context.Context, cfg *Config) error {
 			attrs = append(attrs, slog.String("temporary_exclusion_ends", end.UTC().Format(time.RFC3339)))
 		}
 		slog.Warn("Existing cluster allows automatic node upgrades, which can drain worker nodes and crash awake actors; keeping existing maintenance settings (pass --allow-node-auto-upgrade to silence)", attrs...)
+	} else if !cfg.AllowNodeAutoUpgrade {
+		if name, end, ok := expiringEndOfSupportExclusion(cluster); ok {
+			slog.Warn("Existing cluster's end-of-support maintenance exclusion expires soon; once the minor version reaches end of support, GKE will automatically upgrade nodes unless the cluster is upgraded to a newer minor version (pass --allow-node-auto-upgrade to silence)",
+				slog.String("cluster", cfg.ClusterName),
+				slog.String("exclusion", name),
+				slog.String("exclusion_ends", end.UTC().Format(time.RFC3339)),
+				slog.String("remedy", fmt.Sprintf("upgrade cluster %s to a newer supported minor version and refresh the %s exclusion", cfg.ClusterName, noNodeUpgradesExclusionName)),
+			)
+		}
 	}
 
 	warnMissingSystemPools(cfg, cluster)

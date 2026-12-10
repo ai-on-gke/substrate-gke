@@ -38,6 +38,9 @@ func bootstrapConfig(t *testing.T) Config {
 	if _, set := os.LookupEnv("ENABLE_DATAPLANE_V2"); set {
 		t.Skip("ENABLE_DATAPLANE_V2 is set in the environment; the flag defaults under test depend on it")
 	}
+	if _, set := os.LookupEnv("ALLOW_NODE_AUTO_UPGRADE"); set {
+		t.Skip("ALLOW_NODE_AUTO_UPGRADE is set in the environment; the flag defaults under test depend on it")
+	}
 	if err := bootstrapCmd.ParseFlags(nil); err != nil {
 		t.Fatal(err)
 	}
@@ -231,7 +234,7 @@ func TestBootstrapLeavesExistingNodeAutoUpgradeAlone(t *testing.T) {
 			t.Fatal(err)
 		}
 		if calls := f.calls(); len(calls) != 1 {
-			t.Errorf("re-run made mutating calls %v, want none", calls[1:])
+			t.Errorf("re-run made calls %v, want only initial create", calls)
 		}
 		if out := logs.String(); strings.Contains(out, autoUpgradeWarning) {
 			t.Errorf("re-run warned unexpectedly:\n%s", out)
@@ -448,6 +451,76 @@ func TestBootstrapLeavesExistingNodeAutoUpgradeAlone(t *testing.T) {
 					t.Errorf("expired EoS remedy hasRemove = %v, want %v:\n%s", hasRemove, tc.wantRemove, out)
 				}
 			})
+		}
+	})
+
+	t.Run("active UNTIL_END_OF_SUPPORT exclusion expiring soon warns with exclusion_ends", func(t *testing.T) {
+		soonEnd := nowUTC().Add(24 * time.Hour).Truncate(time.Second)
+		for _, tc := range []struct {
+			name     string
+			end      time.Time
+			allow    bool
+			wantWarn bool
+		}{
+			{"expiring tomorrow warns", soonEnd, false, true},
+			{"expiring tomorrow silenced by flag", soonEnd, true, false},
+			{"expiring in 60 days does not warn", nowUTC().Add(60 * 24 * time.Hour), false, false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				f := newFakeGCP(t)
+				cl := syncedCluster()
+				cl.ReleaseChannel = &containerpb.ReleaseChannel{Channel: containerpb.ReleaseChannel_RAPID}
+				cl.MaintenancePolicy.Window.MaintenanceExclusions[noNodeUpgradesExclusionName].EndTime = timestamppb.New(tc.end)
+				f.cluster = cl
+				c := bootstrapConfig(t)
+				c.AllowNodeAutoUpgrade = tc.allow
+				logs := captureLogs(t)
+
+				if err := createClusterIdempotent(context.Background(), &c); err != nil {
+					t.Fatal(err)
+				}
+				out := logs.String()
+				hasWarn := strings.Contains(out, "end-of-support maintenance exclusion expires soon")
+				if hasWarn != tc.wantWarn {
+					t.Errorf("expiring EoS warning = %v, want %v:\n%s", hasWarn, tc.wantWarn, out)
+				}
+				if tc.wantWarn && !strings.Contains(out, "exclusion_ends="+soonEnd.UTC().Format(time.RFC3339)) {
+					t.Errorf("expiring EoS warning missing exclusion_ends:\n%s", out)
+				}
+			})
+		}
+	})
+
+	t.Run("temporary exclusion starting within clock skew still reports temporary_exclusion_ends", func(t *testing.T) {
+		f := newFakeGCP(t)
+		cl := syncedCluster()
+		cl.ReleaseChannel = &containerpb.ReleaseChannel{Channel: containerpb.ReleaseChannel_RAPID}
+		freezeEnd := nowUTC().Add(7 * 24 * time.Hour).Truncate(time.Second)
+		cl.MaintenancePolicy = &containerpb.MaintenancePolicy{
+			Window: &containerpb.MaintenanceWindow{
+				MaintenanceExclusions: map[string]*containerpb.TimeWindow{
+					"recent-freeze": {
+						StartTime: timestamppb.New(nowUTC().Add(2 * time.Minute)),
+						EndTime:   timestamppb.New(freezeEnd),
+						Options: &containerpb.TimeWindow_MaintenanceExclusionOptions{
+							MaintenanceExclusionOptions: &containerpb.MaintenanceExclusionOptions{
+								Scope: containerpb.MaintenanceExclusionOptions_NO_UPGRADES,
+							},
+						},
+					},
+				},
+			},
+		}
+		f.cluster = cl
+		c := bootstrapConfig(t)
+		logs := captureLogs(t)
+
+		if err := createClusterIdempotent(context.Background(), &c); err != nil {
+			t.Fatal(err)
+		}
+		out := logs.String()
+		if !strings.Contains(out, "temporary_exclusion_ends="+freezeEnd.UTC().Format(time.RFC3339)) {
+			t.Errorf("expected temporary_exclusion_ends within clock skew:\n%s", out)
 		}
 	})
 }
