@@ -212,7 +212,7 @@ go -C tools/setup-gcp run . create cluster [flags]
 | `--location` | Zone or region for the cluster (must be compatible with `--region`). | `CLUSTER_LOCATION` | `us-west1-c` |
 | `--version` | Kubernetes version for a new cluster; below 1.37 is rejected. | `CLUSTER_VERSION` | `1.37` |
 | `--release-channel` | Release channel for the new cluster: `rapid`, `regular`, `stable`, or `none` to unenroll. Empty leaves the cluster on GKE's default channel. | `RELEASE_CHANNEL` | None |
-| `--allow-node-auto-upgrade` | Allow GKE automatic node upgrades on the new cluster (by default, node auto-upgrades are blocked via a `NO_MINOR_OR_NODE_UPGRADES` / `UNTIL_END_OF_SUPPORT` maintenance exclusion on release-channel clusters, or `autoUpgrade=false` on `--release-channel=none`). | `ALLOW_NODE_AUTO_UPGRADE` | `false` |
+| `--allow-node-auto-upgrade` | Allow GKE automatic node upgrades on a new cluster, silence existing-cluster auto-upgrade warnings, and omit `--no-enable-autoupgrade` from suggested system pool commands (by default, node auto-upgrades are blocked via a `NO_MINOR_OR_NODE_UPGRADES` / `UNTIL_END_OF_SUPPORT` maintenance exclusion on release-channel clusters, or `autoUpgrade=false` on `--release-channel=none`). | `ALLOW_NODE_AUTO_UPGRADE` | `false` |
 | `--network` | VPC network name. | `NETWORK` | `default` |
 | `--subnetwork` | VPC subnetwork name. | `SUBNETWORK` | `default` |
 | `--machine-type` | Machine type for the node pool. | `NODE_MACHINE_TYPE` | `c3-standard-4` |
@@ -573,7 +573,7 @@ go -C tools/setup-gcp run . bootstrap [flags]
 | `--cluster-location`| Zone or region for the cluster (must be compatible with `--region`). | `CLUSTER_LOCATION` | `us-west1-c` |
 | `--cluster-version` | Kubernetes version for a new cluster; below 1.37 is rejected. | `CLUSTER_VERSION` | `1.37` |
 | `--release-channel` | Release channel for the new cluster: `rapid`, `regular`, `stable`, or `none` to unenroll. Empty leaves the cluster on GKE's default channel. | `RELEASE_CHANNEL` | None |
-| `--allow-node-auto-upgrade` | Allow GKE automatic node upgrades on the new cluster (by default, node auto-upgrades are blocked via a `NO_MINOR_OR_NODE_UPGRADES` / `UNTIL_END_OF_SUPPORT` maintenance exclusion on release-channel clusters, or `autoUpgrade=false` on `--release-channel=none`). | `ALLOW_NODE_AUTO_UPGRADE` | `false` |
+| `--allow-node-auto-upgrade` | Allow GKE automatic node upgrades on a new cluster, silence existing-cluster auto-upgrade warnings, and omit `--no-enable-autoupgrade` from suggested system pool commands (by default, node auto-upgrades are blocked via a `NO_MINOR_OR_NODE_UPGRADES` / `UNTIL_END_OF_SUPPORT` maintenance exclusion on release-channel clusters, or `autoUpgrade=false` on `--release-channel=none`). | `ALLOW_NODE_AUTO_UPGRADE` | `false` |
 | `--network` | VPC network name. | `NETWORK` | `default` |
 | `--subnetwork` | VPC subnetwork name. | `SUBNETWORK` | `default` |
 | `--machine-type` | Machine type for the node pool. | `NODE_MACHINE_TYPE` | `c3-standard-4` |

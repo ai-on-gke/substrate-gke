@@ -62,6 +62,9 @@ func disablesNodePoolAutoUpgrade(cfg *Config) bool {
 	return !cfg.AllowNodeAutoUpgrade && normalizedReleaseChannel(cfg) == "none"
 }
 
+// noAutoUpgradeManagement disables automatic node upgrades on --release-channel=none
+// pools while keeping AutoRepair: true to preserve GKE's create-time default
+// (proto3 serializes an omitted bool as false whenever Management is non-nil).
 func noAutoUpgradeManagement() *containerpb.NodeManagement {
 	return &containerpb.NodeManagement{
 		AutoUpgrade: false,
@@ -718,7 +721,7 @@ func createClusterIdempotent(ctx context.Context, cfg *Config) error {
 				slog.String("cluster", cfg.ClusterName),
 				slog.String("exclusion", name),
 				slog.String("exclusion_ends", end.UTC().Format(time.RFC3339)),
-				slog.String("remedy", fmt.Sprintf("upgrade cluster %s to a newer supported minor version and refresh the %s exclusion", cfg.ClusterName, noNodeUpgradesExclusionName)),
+				slog.String("remedy", fmt.Sprintf("upgrade cluster %s to a newer supported minor version (exclusion %s extends automatically after a minor upgrade)", cfg.ClusterName, name)),
 			)
 		}
 	}
@@ -935,7 +938,7 @@ var clusterCmd = &cobra.Command{
 }
 
 func addNodeAutoUpgradeFlag(cmd *cobra.Command) {
-	cmd.Flags().BoolVar(&cfg.AllowNodeAutoUpgrade, "allow-node-auto-upgrade", getEnv("ALLOW_NODE_AUTO_UPGRADE", false), "Allow GKE automatic node upgrades on a new cluster (by default, node auto-upgrades are blocked to prevent draining worker nodes and crashing awake actors) [env: ALLOW_NODE_AUTO_UPGRADE]")
+	cmd.Flags().BoolVar(&cfg.AllowNodeAutoUpgrade, "allow-node-auto-upgrade", getEnv("ALLOW_NODE_AUTO_UPGRADE", false), "Allow GKE automatic node upgrades on a new cluster, silence existing-cluster auto-upgrade warnings, and omit --no-enable-autoupgrade from suggested system pool commands (by default, node auto-upgrades are blocked to prevent draining worker nodes and crashing awake actors) [env: ALLOW_NODE_AUTO_UPGRADE]")
 }
 
 func init() {

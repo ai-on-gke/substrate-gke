@@ -487,6 +487,9 @@ func TestBootstrapLeavesExistingNodeAutoUpgradeAlone(t *testing.T) {
 				if tc.wantWarn && !strings.Contains(out, "exclusion_ends="+soonEnd.UTC().Format(time.RFC3339)) {
 					t.Errorf("expiring EoS warning missing exclusion_ends:\n%s", out)
 				}
+				if tc.wantWarn && strings.Contains(out, "refresh") {
+					t.Errorf("expiring EoS warning should not suggest refreshing an UNTIL_END_OF_SUPPORT exclusion:\n%s", out)
+				}
 			})
 		}
 	})
