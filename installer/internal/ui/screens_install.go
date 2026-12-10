@@ -84,6 +84,12 @@ func (s *provisionScreen) Init() tea.Cmd {
 }
 func (s *provisionScreen) CapturesText() bool { return false }
 func (s *provisionScreen) logComp() *execComp { return s.comp }
+func (s *provisionScreen) Stop() {
+	if s.comp.running() {
+		s.deps.Setup.MarkArtifactRepositoryInterrupted()
+	}
+	s.comp.stop()
+}
 
 func (s *provisionScreen) Hints() []Hint {
 	switch {
@@ -115,26 +121,30 @@ func (s *provisionScreen) Update(msg tea.Msg) tea.Cmd {
 		}
 		return nil
 	}
-	if m, ok := msg.(execEvMsg); ok && m.owner == s.comp && !m.ev.Done {
-		switch {
-		case strings.Contains(m.ev.Line, snapshot.ArtifactRepositoryCreateAttemptLine):
-			s.deps.Setup.MarkArtifactRepositoryCreateAttempted()
-		case strings.Contains(m.ev.Line, snapshot.ArtifactRepositoryCreateAcceptedLine):
-			s.deps.Setup.MarkArtifactRepositoryCreateAccepted()
-			s.setArtifactRepositoryLabel(steps.ArtifactRepositoryCreateLabel)
-		case strings.Contains(m.ev.Line, snapshot.ArtifactRepositoryCreateFailedLine):
-			s.deps.Setup.MarkArtifactRepositoryCreateFailed()
-		case strings.Contains(m.ev.Line, snapshot.ArtifactRepositoryCreatedLine):
-			s.deps.Setup.MarkArtifactRepositoryCreated()
-			s.setArtifactRepositoryLabel(steps.ArtifactRepositoryCreateLabel)
-		case strings.Contains(m.ev.Line, snapshot.ArtifactRepositoryExistingLine):
-			// If an earlier attempt in this same run created (or had accepted)
-			// the current target repository, keep it recorded as created; if an
-			// earlier Create request never got a response, treat it as
-			// unconfirmed rather than pre-existing.
-			s.deps.Setup.MarkArtifactRepositoryExisting()
-			if !s.deps.Setup.CreatedCurrentArtifactRepository() {
-				s.setArtifactRepositoryLabel(steps.ArtifactRepositoryExistingLabel)
+	if m, ok := msg.(execEvMsg); ok && m.owner == s.comp {
+		if m.ev.Done {
+			s.deps.Setup.FinalizeArtifactRepositoryAttempt()
+		} else {
+			switch {
+			case strings.Contains(m.ev.Line, snapshot.ArtifactRepositoryCreateAttemptLine):
+				s.deps.Setup.MarkArtifactRepositoryCreateAttempted()
+			case strings.Contains(m.ev.Line, snapshot.ArtifactRepositoryCreateAcceptedLine):
+				s.deps.Setup.MarkArtifactRepositoryCreateAccepted()
+				s.setArtifactRepositoryLabel(steps.ArtifactRepositoryCreateLabel)
+			case strings.Contains(m.ev.Line, snapshot.ArtifactRepositoryCreateFailedLine):
+				s.deps.Setup.MarkArtifactRepositoryCreateFailed()
+			case strings.Contains(m.ev.Line, snapshot.ArtifactRepositoryCreatedLine):
+				s.deps.Setup.MarkArtifactRepositoryCreated()
+				s.setArtifactRepositoryLabel(steps.ArtifactRepositoryCreateLabel)
+			case strings.Contains(m.ev.Line, snapshot.ArtifactRepositoryExistingLine):
+				// If an earlier attempt in this same run confirmed it created
+				// the current target repository, keep it recorded as created;
+				// if an earlier attempt or accepted LRO never completed, treat
+				// it as unconfirmed rather than pre-existing.
+				s.deps.Setup.MarkArtifactRepositoryExisting()
+				if !s.deps.Setup.CreatedCurrentArtifactRepository() {
+					s.setArtifactRepositoryLabel(steps.ArtifactRepositoryExistingLabel)
+				}
 			}
 		}
 	}

@@ -106,6 +106,7 @@ func TestEnsureArtifactRepository(t *testing.T) {
 		{"remote repository", []response{{"GET", repoPath, 200, `{"format":"DOCKER","mode":"REMOTE_REPOSITORY"}`}}, "want STANDARD_REPOSITORY", "", false, false, false},
 		{"lookup denied", []response{{"GET", repoPath, 403, `{"error":{"code":403,"message":"lookup denied"}}`}}, "lookup denied", "", false, false, false},
 		{"create denied", []response{notFound, {"POST", create.path, 403, `{"error":{"code":403,"message":"create denied"}}`}}, "create denied", "", true, false, true},
+		{"create server error", []response{notFound, {"POST", create.path, 503, `{"error":{"code":503,"message":"unavailable"}}`}}, "unavailable", "", true, false, false},
 		{"concurrent create", []response{notFound, {"POST", create.path, 409, `{"error":{"code":409,"message":"already exists"}}`}, get}, "", "Artifact Registry repository already exists", true, false, false},
 		{"concurrent create still finishing", []response{notFound, {"POST", create.path, 409, `{"error":{"code":409,"message":"already exists"}}`}, notFound, get}, "", "Artifact Registry repository already exists", true, false, false},
 		{"operation failed", []response{notFound, create, {"GET", operationPath, 200, `{"done":true,"error":{"code":7,"message":"operation denied"}}`}}, "operation denied", "", true, true, true},

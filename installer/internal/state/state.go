@@ -500,15 +500,15 @@ func (s *Setup) MarkArtifactRepositoryCreateAttempted() {
 		return
 	}
 	switch s.artifactRepositories[s.BuildRepository()].status {
-	case artifactRepoAccepted, artifactRepoCreated:
+	case artifactRepoUnconfirmed, artifactRepoAccepted, artifactRepoCreated:
 		return
 	}
 	s.setArtifactRepositoryStatus(artifactRepoAttempted)
 }
 
 // MarkArtifactRepositoryCreateAccepted records that Artifact Registry accepted
-// a Create request for the current target repository (tentatively created
-// unless the LRO later reports a terminal failure).
+// a Create request for the current target repository (tentative until the LRO
+// completes with Created or reports a terminal failure).
 func (s *Setup) MarkArtifactRepositoryCreateAccepted() {
 	if !s.CreatesArtifactRepository() {
 		return
@@ -520,7 +520,8 @@ func (s *Setup) MarkArtifactRepositoryCreateAccepted() {
 }
 
 // MarkArtifactRepositoryCreateFailed clears tentative attempt/accepted state
-// when the server explicitly rejects Create or the creation LRO fails.
+// when the server explicitly rejects Create with a 4xx error or the creation
+// LRO reports a terminal failure.
 func (s *Setup) MarkArtifactRepositoryCreateFailed() {
 	if !s.CreatesArtifactRepository() {
 		return
@@ -531,8 +532,9 @@ func (s *Setup) MarkArtifactRepositoryCreateFailed() {
 	}
 }
 
-// MarkArtifactRepositoryCreated records that this run's bootstrap created the
-// Artifact Registry repository targeted by the current setup choices.
+// MarkArtifactRepositoryCreated records that this run's bootstrap confirmed it
+// created the Artifact Registry repository targeted by the current setup
+// choices.
 func (s *Setup) MarkArtifactRepositoryCreated() {
 	if !s.CreatesArtifactRepository() {
 		return
@@ -540,32 +542,62 @@ func (s *Setup) MarkArtifactRepositoryCreated() {
 	s.setArtifactRepositoryStatus(artifactRepoCreated)
 }
 
-// CreatedCurrentArtifactRepository reports whether this run created (or had
-// accepted without a terminal failure) the Artifact Registry repository
-// targeted by the current setup choices.
+// CreatedCurrentArtifactRepository reports whether this run confirmed it
+// created the Artifact Registry repository targeted by the current setup
+// choices.
 func (s *Setup) CreatedCurrentArtifactRepository() bool {
-	if !s.CreatesArtifactRepository() {
-		return false
-	}
-	status := s.artifactRepositories[s.BuildRepository()].status
-	return status == artifactRepoCreated || status == artifactRepoAccepted
+	return s.CreatesArtifactRepository() && s.artifactRepositories[s.BuildRepository()].status == artifactRepoCreated
 }
 
 // MarkArtifactRepositoryExisting records that bootstrap found the current
-// target Artifact Registry repository already present. If an earlier attempt
-// in this run sent a Create request whose outcome was never confirmed, the
-// repository is marked unconfirmed rather than pre-existing.
+// target Artifact Registry repository already present. A repository this run
+// already confirmed it created stays created; an earlier unconfirmed or
+// accepted-but-unfinished attempt downgrades to unconfirmed so cleanup neither
+// emits --delete-repository nor claims the repository predates this run. A
+// first-attempt 409 (Attempted in the current attempt with no prior
+// unconfirmed attempt) still records Existing.
 func (s *Setup) MarkArtifactRepositoryExisting() {
 	if !s.CreatesArtifactRepository() {
 		return
 	}
 	switch s.artifactRepositories[s.BuildRepository()].status {
-	case artifactRepoCreated, artifactRepoAccepted:
+	case artifactRepoCreated:
 		return
-	case artifactRepoAttempted, artifactRepoUnconfirmed:
+	case artifactRepoAccepted, artifactRepoUnconfirmed:
 		s.setArtifactRepositoryStatus(artifactRepoUnconfirmed)
 	default:
 		s.setArtifactRepositoryStatus(artifactRepoExisting)
+	}
+}
+
+// FinalizeArtifactRepositoryAttempt closes out an ended bootstrap attempt: any
+// in-flight Attempted or Accepted state that never reached Created, Existing,
+// or Failed becomes Unconfirmed so a retry does not treat the repository as
+// pre-existing or confirmed created.
+func (s *Setup) FinalizeArtifactRepositoryAttempt() {
+	if !s.CreatesArtifactRepository() {
+		return
+	}
+	switch s.artifactRepositories[s.BuildRepository()].status {
+	case artifactRepoAttempted, artifactRepoAccepted:
+		s.setArtifactRepositoryStatus(artifactRepoUnconfirmed)
+	}
+}
+
+// MarkArtifactRepositoryInterrupted records that bootstrap was left running
+// (for example via /back) before repository creation was confirmed. Because
+// the orphaned child process may still create the repository, Unknown,
+// Attempted, and Accepted states become Unconfirmed while confirmed Created
+// and Existing states are preserved.
+func (s *Setup) MarkArtifactRepositoryInterrupted() {
+	if !s.CreatesArtifactRepository() {
+		return
+	}
+	switch s.artifactRepositories[s.BuildRepository()].status {
+	case artifactRepoCreated, artifactRepoExisting, artifactRepoUnconfirmed:
+		return
+	default:
+		s.setArtifactRepositoryStatus(artifactRepoUnconfirmed)
 	}
 }
 
@@ -577,8 +609,9 @@ func (s *Setup) SawExistingArtifactRepository() bool {
 }
 
 // OtherCreatedArtifactRepositories returns any Artifact Registry repositories
-// created earlier in this run for a different project, region, or repository
-// name than the final target, sorted alphabetically by repository path.
+// confirmed created earlier in this run for a different project, region, or
+// repository name than the final target, sorted alphabetically by repository
+// path.
 func (s *Setup) OtherCreatedArtifactRepositories() []ArtifactRepositoryTarget {
 	if len(s.artifactRepositories) == 0 {
 		return nil
@@ -589,7 +622,7 @@ func (s *Setup) OtherCreatedArtifactRepositories() []ArtifactRepositoryTarget {
 	}
 	var other []ArtifactRepositoryTarget
 	for key, rec := range s.artifactRepositories {
-		if key != current && (rec.status == artifactRepoCreated || rec.status == artifactRepoAccepted) {
+		if key != current && rec.status == artifactRepoCreated {
 			other = append(other, rec.target)
 		}
 	}

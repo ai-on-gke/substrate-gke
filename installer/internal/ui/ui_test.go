@@ -4637,16 +4637,18 @@ func TestProvisionTracksArtifactRepositoryCreation(t *testing.T) {
 			DryRun:  true,
 		}
 		scr := newProvisionScreen(deps)
-		// Attempt 1 accepts Create, then polling fails before Created is logged.
+		// Attempt 1 confirms repository creation, then fails a later step.
 		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "Step 2/10: Creating Artifact Registry repository..."}})
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "INFO " + snapshot.ArtifactRepositoryCreateAttemptLine}})
 		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "INFO " + snapshot.ArtifactRepositoryCreateAcceptedLine}})
-		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Done: true, Err: errors.New("poll failed")}})
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "INFO " + snapshot.ArtifactRepositoryCreatedLine}})
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Done: true, Err: errors.New("cluster failed")}})
 		// Retry sees "already exists" on attempt 2, but remembers attempt 1 created it.
 		scr.Update(key("r"))
 		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "Step 2/10: Creating Artifact Registry repository..."}})
 		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "INFO " + snapshot.ArtifactRepositoryExistingLine}})
 		if !st.CreatedCurrentArtifactRepository() {
-			t.Fatal("retry lost CreatedCurrentArtifactRepository() after attempt 1 accepted creation")
+			t.Fatal("retry lost CreatedCurrentArtifactRepository() after attempt 1 confirmed creation")
 		}
 		if view := scr.View(120); !strings.Contains(view, steps.ArtifactRepositoryCreateLabel) {
 			t.Errorf("retry changed checklist label away from create:\n%s", view)
@@ -4666,6 +4668,90 @@ func TestProvisionTracksArtifactRepositoryCreation(t *testing.T) {
 		}
 		if view := scr2.View(120); !strings.Contains(view, steps.ArtifactRepositoryExistingLabel) {
 			t.Errorf("view for different pre-existing repo missing %q:\n%s", steps.ArtifactRepositoryExistingLabel, view)
+		}
+	})
+
+	t.Run("accepted create with interrupted poll downgrades to unconfirmed on retry", func(t *testing.T) {
+		st := state.NewSetup()
+		st.ProjectID = "acme"
+		st.NewCluster(st.ClusterName)
+		deps := &Deps{
+			Setup:   st,
+			Runner:  execx.DryRun{Delay: time.Millisecond},
+			Builder: snapshot.NewBuilder(t.TempDir(), true),
+			DryRun:  true,
+		}
+		scr := newProvisionScreen(deps)
+		// Attempt 1 accepts Create, then polling fails before Created is logged.
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "Step 2/10: Creating Artifact Registry repository..."}})
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "INFO " + snapshot.ArtifactRepositoryCreateAttemptLine}})
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "INFO " + snapshot.ArtifactRepositoryCreateAcceptedLine}})
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Done: true, Err: errors.New("poll failed")}})
+		// Retry sees "already exists": since LRO completion was never observed,
+		// do not claim created (--delete-repository) or pre-existing.
+		scr.Update(key("r"))
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "Step 2/10: Creating Artifact Registry repository..."}})
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "INFO " + snapshot.ArtifactRepositoryExistingLine}})
+		if st.CreatedCurrentArtifactRepository() {
+			t.Fatal("unconfirmed accepted LRO should not mark CreatedCurrentArtifactRepository()")
+		}
+		if st.SawExistingArtifactRepository() {
+			t.Fatal("unconfirmed accepted LRO should not claim repository was pre-existing")
+		}
+		st.ArtifactRegistryRepository = "other-repo"
+		if got := st.OtherCreatedArtifactRepositories(); len(got) != 0 {
+			t.Fatalf("OtherCreatedArtifactRepositories() = %v, want empty for unconfirmed accepted LRO", got)
+		}
+	})
+
+	t.Run("first-attempt 409 conflict still records pre-existing repository", func(t *testing.T) {
+		st := state.NewSetup()
+		st.ProjectID = "acme"
+		st.NewCluster(st.ClusterName)
+		deps := &Deps{
+			Setup:   st,
+			Runner:  execx.DryRun{Delay: time.Millisecond},
+			Builder: snapshot.NewBuilder(t.TempDir(), true),
+			DryRun:  true,
+		}
+		scr := newProvisionScreen(deps)
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "Step 2/10: Creating Artifact Registry repository..."}})
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "INFO " + snapshot.ArtifactRepositoryCreateAttemptLine}})
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "INFO " + snapshot.ArtifactRepositoryExistingLine}})
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Done: true}})
+		if st.CreatedCurrentArtifactRepository() {
+			t.Fatal("first-attempt 409 should not mark CreatedCurrentArtifactRepository()")
+		}
+		if !st.SawExistingArtifactRepository() {
+			t.Fatal("first-attempt 409 should record SawExistingArtifactRepository()")
+		}
+	})
+
+	t.Run("leaving provision screen mid-run marks target unconfirmed on return", func(t *testing.T) {
+		st := state.NewSetup()
+		st.ProjectID = "acme"
+		st.NewCluster(st.ClusterName)
+		deps := &Deps{
+			Setup:   st,
+			Runner:  execx.DryRun{Delay: time.Second},
+			Builder: snapshot.NewBuilder(t.TempDir(), true),
+			DryRun:  true,
+		}
+		scr := newProvisionScreen(deps)
+		scr.Init()
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "Step 1/10: Enabling required APIs..."}})
+		// User runs /back while bootstrap is still running; Stop() records
+		// interruption because the orphaned process may still create the repo.
+		scr.Stop()
+
+		scr2 := newProvisionScreen(deps)
+		scr2.Update(execEvMsg{owner: scr2.comp, ev: execx.Event{Line: "Step 2/10: Creating Artifact Registry repository..."}})
+		scr2.Update(execEvMsg{owner: scr2.comp, ev: execx.Event{Line: "INFO " + snapshot.ArtifactRepositoryExistingLine}})
+		if st.CreatedCurrentArtifactRepository() {
+			t.Fatal("interrupted run should not mark CreatedCurrentArtifactRepository()")
+		}
+		if st.SawExistingArtifactRepository() {
+			t.Fatal("interrupted run should not claim repository was pre-existing")
 		}
 	})
 

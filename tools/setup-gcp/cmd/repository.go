@@ -88,9 +88,11 @@ func ensureArtifactRepository(ctx context.Context, svc *artifactregistry.Service
 		// created it after our lookup.
 		var apiErr *googleapi.Error
 		if !errors.As(err, &apiErr) || apiErr.Code != 409 {
-			if apiErr != nil {
-				// The server explicitly rejected the Create request, so this
-				// attempt did not create the repository. Update
+			if apiErr != nil && apiErr.Code >= 400 && apiErr.Code < 500 {
+				// The server explicitly rejected the Create request with a
+				// client error, so this attempt did not create the repository.
+				// Leave 5xx and transport errors unconfirmed because the server
+				// may have accepted the request before failing. Update
 				// snapshot.ArtifactRepositoryCreateFailedLine in lockstep.
 				slog.Info("Artifact Registry repository creation failed", "repository", name)
 			}
@@ -99,10 +101,11 @@ func ensureArtifactRepository(ctx context.Context, svc *artifactregistry.Service
 		created = false
 	} else {
 		// Log as soon as Create is accepted (before polling) so a poll error,
-		// cancel, or back-out during the LRO still lets a retry remember this
-		// run created the repository (#166). installer/internal/snapshot
-		// parses this exact log message; update
-		// snapshot.ArtifactRepositoryCreateAcceptedLine in lockstep.
+		// cancel, or back-out during the LRO still records that this run had a
+		// creation accepted and keeps a retry from claiming the repository was
+		// pre-existing (#166). installer/internal/snapshot parses this exact
+		// log message; update snapshot.ArtifactRepositoryCreateAcceptedLine in
+		// lockstep.
 		slog.Info("Accepted Artifact Registry repository creation", "repository", name)
 		if err := waitForRepositoryOperation(ctx, svc, op); err != nil {
 			if errors.Is(err, errRepositoryOperationFailed) {
