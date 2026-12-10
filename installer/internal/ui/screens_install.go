@@ -37,10 +37,11 @@ import (
 // ─── Provision GCP resources ───────────────────────────────────────────────
 
 type provisionScreen struct {
-	deps           *Deps
-	comp           *execComp
-	checkingDocker bool
-	dockerError    string
+	deps             *Deps
+	comp             *execComp
+	checkingDocker   bool
+	dockerError      string
+	bootstrapStarted bool
 }
 
 type provisionDockerMsg struct {
@@ -65,6 +66,7 @@ func (s *provisionScreen) setArtifactRepositoryLabel(label string) {
 
 func (s *provisionScreen) Init() tea.Cmd {
 	s.dockerError = ""
+	s.bootstrapStarted = false
 	s.setArtifactRepositoryLabel(steps.ArtifactRepositoryCreateLabel)
 	st := s.deps.Setup
 	if s.deps.DryRun || !st.CreatesArtifactRepository() || !s.deps.Builder.BuildsWithDocker(st) {
@@ -85,7 +87,7 @@ func (s *provisionScreen) Init() tea.Cmd {
 func (s *provisionScreen) CapturesText() bool { return false }
 func (s *provisionScreen) logComp() *execComp { return s.comp }
 func (s *provisionScreen) Stop() {
-	if s.comp.running() {
+	if s.comp.running() && s.bootstrapStarted {
 		s.deps.Setup.MarkArtifactRepositoryInterrupted()
 	}
 	s.comp.stop()
@@ -125,6 +127,9 @@ func (s *provisionScreen) Update(msg tea.Msg) tea.Cmd {
 		if m.ev.Done {
 			s.deps.Setup.FinalizeArtifactRepositoryAttempt()
 		} else {
+			if strings.Contains(m.ev.Line, "Step ") {
+				s.bootstrapStarted = true
+			}
 			switch {
 			case strings.Contains(m.ev.Line, snapshot.ArtifactRepositoryCreateAttemptLine):
 				s.deps.Setup.MarkArtifactRepositoryCreateAttempted()
@@ -162,6 +167,7 @@ func (s *provisionScreen) Update(msg tea.Msg) tea.Cmd {
 				return s.Init()
 			}
 			if s.comp.failed != nil {
+				s.bootstrapStarted = false
 				s.setArtifactRepositoryLabel(steps.ArtifactRepositoryCreateLabel)
 				return s.comp.restart()
 			}

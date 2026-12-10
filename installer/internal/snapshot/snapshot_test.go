@@ -2050,8 +2050,8 @@ func TestArtifactRegistryBootstrap(t *testing.T) {
 			if slices.Contains(spec.SimLines, "Step 2/10: Creating Artifact Registry repository...") != tc.create || !slices.Contains(spec.SimLines, fmt.Sprintf("Step %d/%d: Creating Monitoring Dashboards...", steps, steps)) {
 				t.Errorf("unexpected bootstrap output: %v", spec.SimLines)
 			}
-			if slices.Contains(spec.SimLines, ArtifactRepositoryCreatedLine) != tc.create {
-				t.Errorf("bootstrap sim lines created marker mismatch: %v", spec.SimLines)
+			if slices.Contains(spec.SimLines, ArtifactRepositoryCreatedLine) {
+				t.Errorf("dry-run bootstrap sim lines must stay conservative and omit created marker: %v", spec.SimLines)
 			}
 			if tc.create {
 				st.MarkArtifactRepositoryCreated()

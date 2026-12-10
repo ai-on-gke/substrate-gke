@@ -4737,20 +4737,43 @@ func TestProvisionTracksArtifactRepositoryCreation(t *testing.T) {
 			Builder: snapshot.NewBuilder(t.TempDir(), true),
 			DryRun:  true,
 		}
-		scr := newProvisionScreen(deps)
+		// Backing out during substrate fetch (before any bootstrap Step line)
+		// must not mark the target unconfirmed.
+		scrFetch := newProvisionScreen(deps)
+		scrFetch.Init()
+		scrFetch.Update(execEvMsg{owner: scrFetch.comp, ev: execx.Event{Line: "Fetching Substrate..."}})
+		scrFetch.Stop()
+		scrAfterFetch := newProvisionScreen(deps)
+		scrAfterFetch.Update(execEvMsg{owner: scrAfterFetch.comp, ev: execx.Event{Line: "Step 2/10: Creating Artifact Registry repository..."}})
+		scrAfterFetch.Update(execEvMsg{owner: scrAfterFetch.comp, ev: execx.Event{Line: "INFO " + snapshot.ArtifactRepositoryExistingLine}})
+		if !st.SawExistingArtifactRepository() {
+			t.Fatal("backing out before setup-gcp started should not mark repository unconfirmed")
+		}
+
+		// Backing out once setup-gcp has started (a Step line was seen) marks
+		// the target unconfirmed because the orphaned process may still create
+		// the repository.
+		st2 := state.NewSetup()
+		st2.ProjectID = "acme"
+		st2.NewCluster(st2.ClusterName)
+		deps2 := &Deps{
+			Setup:   st2,
+			Runner:  execx.DryRun{Delay: time.Second},
+			Builder: snapshot.NewBuilder(t.TempDir(), true),
+			DryRun:  true,
+		}
+		scr := newProvisionScreen(deps2)
 		scr.Init()
 		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "Step 1/10: Enabling required APIs..."}})
-		// User runs /back while bootstrap is still running; Stop() records
-		// interruption because the orphaned process may still create the repo.
 		scr.Stop()
 
-		scr2 := newProvisionScreen(deps)
+		scr2 := newProvisionScreen(deps2)
 		scr2.Update(execEvMsg{owner: scr2.comp, ev: execx.Event{Line: "Step 2/10: Creating Artifact Registry repository..."}})
 		scr2.Update(execEvMsg{owner: scr2.comp, ev: execx.Event{Line: "INFO " + snapshot.ArtifactRepositoryExistingLine}})
-		if st.CreatedCurrentArtifactRepository() {
+		if st2.CreatedCurrentArtifactRepository() {
 			t.Fatal("interrupted run should not mark CreatedCurrentArtifactRepository()")
 		}
-		if st.SawExistingArtifactRepository() {
+		if st2.SawExistingArtifactRepository() {
 			t.Fatal("interrupted run should not claim repository was pre-existing")
 		}
 	})

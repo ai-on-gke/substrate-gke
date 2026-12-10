@@ -87,6 +87,7 @@ func ensureArtifactRepository(ctx context.Context, svc *artifactregistry.Service
 	// snapshot.ArtifactRepositoryCreateAttemptLine in lockstep.
 	slog.Info("Requesting Artifact Registry repository creation", "repository", name)
 	created := true
+	var createErr error
 	op, err := repositories.Create(parent, &artifactregistry.Repository{
 		Format: "DOCKER",
 		Mode:   "STANDARD_REPOSITORY",
@@ -96,17 +97,18 @@ func ensureArtifactRepository(ctx context.Context, svc *artifactregistry.Service
 		// created it after our lookup.
 		var apiErr *googleapi.Error
 		if !errors.As(err, &apiErr) || apiErr.Code != 409 {
-			if apiErr != nil && apiErr.Code >= 400 && apiErr.Code < 500 {
+			if apiErr != nil && apiErr.Code >= 400 && apiErr.Code < 500 && apiErr.Code != 408 && apiErr.Code != 499 {
 				// The server explicitly rejected the Create request with a
 				// client error, so this attempt did not create the repository.
-				// Leave 5xx and transport errors unconfirmed because the server
-				// may have accepted the request before failing. Update
-				// snapshot.ArtifactRepositoryCreateFailedLine in lockstep.
+				// Leave 408/499, 5xx, and transport errors unconfirmed because
+				// the server may have accepted the request before failing.
+				// Update snapshot.ArtifactRepositoryCreateFailedLine in lockstep.
 				slog.Info("Artifact Registry repository creation failed", "repository", name)
 			}
 			return fmt.Errorf("create artifact repository %s: %w", name, err)
 		}
 		created = false
+		createErr = err
 	} else {
 		// Log as soon as Create is accepted (before polling) so a poll error,
 		// cancel, or back-out during the LRO still records that this run had a
@@ -122,22 +124,32 @@ func ensureArtifactRepository(ctx context.Context, svc *artifactregistry.Service
 				// interrupted, so clear the tentative accepted state. Update
 				// snapshot.ArtifactRepositoryCreateFailedLine in lockstep.
 				slog.Info("Artifact Registry repository creation failed", "repository", name)
+				if opErr.code == 6 { // gRPC ALREADY_EXISTS
+					created = false
+					createErr = err
+				}
 			}
-			return err
+			if created {
+				return err
+			}
+		} else {
+			// Log completion before the follow-up Get and checks as well.
+			// installer/internal/snapshot parses this exact log message; update
+			// snapshot.ArtifactRepositoryCreatedLine in lockstep.
+			slog.Info("Created Artifact Registry repository", "repository", name)
 		}
-		// Log completion before the follow-up Get and checks as well.
-		// installer/internal/snapshot parses this exact log message; update
-		// snapshot.ArtifactRepositoryCreatedLine in lockstep.
-		slog.Info("Created Artifact Registry repository", "repository", name)
 	}
 
 	if !created {
 		existing, err = getArtifactRepositoryAfterConflict(ctx, repositories, name)
+		if err != nil {
+			return fmt.Errorf("get created artifact repository %s after conflict (%w): %v", name, createErr, err)
+		}
 	} else {
 		existing, err = repositories.Get(name).Context(ctx).Do()
-	}
-	if err != nil {
-		return fmt.Errorf("get created artifact repository %s: %w", name, err)
+		if err != nil {
+			return fmt.Errorf("get created artifact repository %s: %w", name, err)
+		}
 	}
 	return checkArtifactRepository(existing, created)
 }

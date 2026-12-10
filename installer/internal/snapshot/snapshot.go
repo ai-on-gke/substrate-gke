@@ -974,11 +974,9 @@ func (b *Builder) Bootstrap(st *state.Setup) execx.Spec {
 	lines := b.fetchSimLines()
 	for i, phase := range phases {
 		lines = append(lines, fmt.Sprintf("Step %d/%d: %s", i+1, len(phases), phase))
-		if phase == "Creating Artifact Registry repository..." {
-			// Dry runs have no GCP state to inspect, so they simulate creating
-			// a new repository.
-			lines = append(lines, ArtifactRepositoryCreatedLine)
-		}
+		// Dry runs intentionally omit ArtifactRepositoryCreatedLine so the
+		// simulated exit summary stays conservative and does not emit
+		// --delete-repository for a repository that may already exist (#166).
 	}
 	run := "go -C " + ShellQuote(b.SetupGCP) + " run . bootstrap"
 	env := b.env(st)
