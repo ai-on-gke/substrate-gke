@@ -111,7 +111,7 @@ func TestEnsureArtifactRepository(t *testing.T) {
 		{"concurrent create still finishing", []response{notFound, {"POST", create.path, 409, `{"error":{"code":409,"message":"already exists"}}`}, notFound, get}, "", "Artifact Registry repository already exists", true, false, false},
 		{"operation failed", []response{notFound, create, {"GET", operationPath, 200, `{"done":true,"error":{"code":7,"message":"operation denied"}}`}}, "operation denied", "", true, true, true},
 		{"poll failed", []response{notFound, create, {"GET", operationPath, 403, `{"error":{"code":403,"message":"poll denied"}}`}}, "poll denied", "", true, true, false},
-		{"malformed operation", []response{notFound, {"POST", create.path, 200, `{}`}}, "without a name", "", true, true, true},
+		{"malformed operation", []response{notFound, {"POST", create.path, 200, `{}`}}, "without a name", "", true, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var logs bytes.Buffer

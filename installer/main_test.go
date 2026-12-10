@@ -367,14 +367,14 @@ func TestSummaryKeepsAnExistingArtifactRepository(t *testing.T) {
 			name:        "new cluster default repo observed existing",
 			newCluster:  true,
 			sawExisting: true,
-			wantNote:    "Artifact Registry repository ate-images was already present (not created by this run), so it is kept; add --delete-repository to cleanup-gcp if nothing else uses it.",
+			wantNote:    "Artifact Registry repository ate-images was already present (either pre-existing or created by an earlier run), so it is kept; add --delete-repository to cleanup-gcp if nothing else uses it.",
 		},
 		{
 			name:        "existing cluster custom repo observed existing",
 			newCluster:  false,
 			repository:  "shared-images",
 			sawExisting: true,
-			wantNote:    "Artifact Registry repository shared-images was already present (not created by this run), so it is kept; add --repository 'shared-images' --delete-repository to cleanup-gcp if nothing else uses it.",
+			wantNote:    "Artifact Registry repository shared-images was already present (either pre-existing or created by an earlier run), so it is kept; add --repository 'shared-images' --delete-repository to cleanup-gcp if nothing else uses it.",
 		},
 		{
 			name:        "unknown origin when neither marker was seen",
@@ -388,7 +388,7 @@ func TestSummaryKeepsAnExistingArtifactRepository(t *testing.T) {
 			repository:  "shared-images",
 			sawExisting: true,
 			otherRepo:   "first-images",
-			wantNote:    "Artifact Registry repository shared-images was already present (not created by this run), so it is kept; add --repository 'shared-images' --delete-repository to cleanup-gcp if nothing else uses it.",
+			wantNote:    "Artifact Registry repository shared-images was already present (either pre-existing or created by an earlier run), so it is kept; add --repository 'shared-images' --delete-repository to cleanup-gcp if nothing else uses it.",
 			wantOther:   "gcloud artifacts repositories delete 'first-images' --location='us-west1' --project='acme'",
 		},
 		{
@@ -441,7 +441,7 @@ func TestSummaryKeepsAnExistingArtifactRepository(t *testing.T) {
 				if !strings.Contains(out, tc.wantNote) {
 					t.Errorf("summary missing kept-repository note %q:\n%s", tc.wantNote, out)
 				}
-			} else if strings.Contains(out, "not created by this run") || strings.Contains(out, "could not confirm whether this run created it") {
+			} else if strings.Contains(out, "was already present") || strings.Contains(out, "could not confirm whether this run created it") {
 				t.Errorf("summary should not print kept-repository note:\n%s", out)
 			}
 			if tc.wantOther != "" && !strings.Contains(out, tc.wantOther) {

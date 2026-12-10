@@ -33,10 +33,18 @@ var (
 	repositoryConflictWait = 30 * time.Second
 )
 
-// errRepositoryOperationFailed marks a terminal Artifact Registry operation
-// failure (an LRO that completed with an error, or a malformed operation
-// response) as distinct from a transient poll error or context cancellation.
-var errRepositoryOperationFailed = errors.New("artifact repository creation operation failed")
+// repositoryOperationError marks a terminal Artifact Registry operation
+// failure (an LRO that completed with an error), distinct from a transient
+// poll error, malformed response, or context cancellation.
+type repositoryOperationError struct {
+	name    string
+	code    int64
+	message string
+}
+
+func (e *repositoryOperationError) Error() string {
+	return fmt.Sprintf("artifact repository operation %s failed (code %d): %s", e.name, e.code, e.message)
+}
 
 func validateRepositoryFlags(ctx context.Context, cfg *Config) error {
 	if err := resolveProjectID(ctx, cfg); err != nil {
@@ -108,7 +116,8 @@ func ensureArtifactRepository(ctx context.Context, svc *artifactregistry.Service
 		// lockstep.
 		slog.Info("Accepted Artifact Registry repository creation", "repository", name)
 		if err := waitForRepositoryOperation(ctx, svc, op); err != nil {
-			if errors.Is(err, errRepositoryOperationFailed) {
+			var opErr *repositoryOperationError
+			if errors.As(err, &opErr) {
 				// The operation itself failed rather than polling being
 				// interrupted, so clear the tentative accepted state. Update
 				// snapshot.ArtifactRepositoryCreateFailedLine in lockstep.
@@ -171,12 +180,12 @@ func waitForRepositoryOperation(ctx context.Context, svc *artifactregistry.Servi
 	for {
 		if op.Done {
 			if op.Error != nil {
-				return fmt.Errorf("%w %s (code %d): %s", errRepositoryOperationFailed, op.Name, op.Error.Code, op.Error.Message)
+				return &repositoryOperationError{name: op.Name, code: op.Error.Code, message: op.Error.Message}
 			}
 			return nil
 		}
 		if op.Name == "" {
-			return fmt.Errorf("%w: artifact registry returned an unfinished operation without a name", errRepositoryOperationFailed)
+			return errors.New("artifact registry returned an unfinished operation without a name")
 		}
 		name := op.Name
 		var err error

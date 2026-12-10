@@ -142,7 +142,7 @@ func (s *provisionScreen) Update(msg tea.Msg) tea.Cmd {
 				// if an earlier attempt or accepted LRO never completed, treat
 				// it as unconfirmed rather than pre-existing.
 				s.deps.Setup.MarkArtifactRepositoryExisting()
-				if !s.deps.Setup.CreatedCurrentArtifactRepository() {
+				if s.deps.Setup.SawExistingArtifactRepository() {
 					s.setArtifactRepositoryLabel(steps.ArtifactRepositoryExistingLabel)
 				}
 			}

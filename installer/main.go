@@ -369,7 +369,7 @@ func printSummary(app *ui.App, deps *ui.Deps, cleaned bool) {
 			flag = "--repository " + snapshot.ShellQuote(st.RepositoryName()) + " --delete-repository"
 		}
 		if st.SawExistingArtifactRepository() {
-			note("Artifact Registry repository " + st.RepositoryName() + " was already present (not created by this run), so it is kept; add " + flag + " to cleanup-gcp if nothing else uses it.")
+			note("Artifact Registry repository " + st.RepositoryName() + " was already present (either pre-existing or created by an earlier run), so it is kept; add " + flag + " to cleanup-gcp if nothing else uses it.")
 		} else {
 			note("Artifact Registry repository " + st.RepositoryName() + " is kept (could not confirm whether this run created it); add " + flag + " to cleanup-gcp if nothing else uses it.")
 		}

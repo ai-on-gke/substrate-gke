@@ -4819,5 +4819,43 @@ func TestProvisionTracksArtifactRepositoryCreation(t *testing.T) {
 		if st.SawExistingArtifactRepository() {
 			t.Fatal("unconfirmed retry should not claim repository was pre-existing")
 		}
+		if view := scr.View(120); strings.Contains(view, steps.ArtifactRepositoryExistingLabel) {
+			t.Errorf("unconfirmed retry should not switch checklist label to existing:\n%s", view)
+		}
+	})
+
+	t.Run("unconfirmed attempt survives later accepted-then-failed LRO", func(t *testing.T) {
+		st := state.NewSetup()
+		st.ProjectID = "acme"
+		st.NewCluster(st.ClusterName)
+		deps := &Deps{
+			Setup:   st,
+			Runner:  execx.DryRun{Delay: time.Millisecond},
+			Builder: snapshot.NewBuilder(t.TempDir(), true),
+			DryRun:  true,
+		}
+		scr := newProvisionScreen(deps)
+		// Attempt 1 drops after Requesting -> Unconfirmed (everUnconfirmed=true).
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "Step 2/10: Creating Artifact Registry repository..."}})
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "INFO " + snapshot.ArtifactRepositoryCreateAttemptLine}})
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Done: true, Err: errors.New("connection reset")}})
+		// Attempt 2 gets Accepted, then its LRO fails with ALREADY_EXISTS.
+		scr.Update(key("r"))
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "INFO " + snapshot.ArtifactRepositoryCreateAttemptLine}})
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "INFO " + snapshot.ArtifactRepositoryCreateAcceptedLine}})
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "INFO " + snapshot.ArtifactRepositoryCreateFailedLine}})
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Done: true, Err: errors.New("operation failed")}})
+		// Attempt 3 sees "already exists": must stay unconfirmed, not pre-existing.
+		scr.Update(key("r"))
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "INFO " + snapshot.ArtifactRepositoryExistingLine}})
+		if st.CreatedCurrentArtifactRepository() {
+			t.Fatal("unconfirmed attempt should not mark CreatedCurrentArtifactRepository()")
+		}
+		if st.SawExistingArtifactRepository() {
+			t.Fatal("failed LRO after earlier unconfirmed attempt must not claim repository was pre-existing")
+		}
+		if view := scr.View(120); strings.Contains(view, steps.ArtifactRepositoryExistingLabel) {
+			t.Errorf("unconfirmed retry should not switch checklist label to existing:\n%s", view)
+		}
 	})
 }

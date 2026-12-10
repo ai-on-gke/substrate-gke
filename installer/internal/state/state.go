@@ -471,8 +471,9 @@ const (
 )
 
 type artifactRepoRecord struct {
-	target ArtifactRepositoryTarget
-	status artifactRepoStatus
+	target          ArtifactRepositoryTarget
+	status          artifactRepoStatus
+	everUnconfirmed bool
 }
 
 func (s *Setup) currentArtifactRepositoryTarget() ArtifactRepositoryTarget {
@@ -487,9 +488,15 @@ func (s *Setup) setArtifactRepositoryStatus(status artifactRepoStatus) {
 	if s.artifactRepositories == nil {
 		s.artifactRepositories = make(map[string]artifactRepoRecord)
 	}
-	s.artifactRepositories[s.BuildRepository()] = artifactRepoRecord{
-		target: s.currentArtifactRepositoryTarget(),
-		status: status,
+	key := s.BuildRepository()
+	everUnconfirmed := s.artifactRepositories[key].everUnconfirmed || status == artifactRepoUnconfirmed
+	if status == artifactRepoCreated {
+		everUnconfirmed = false
+	}
+	s.artifactRepositories[key] = artifactRepoRecord{
+		target:          s.currentArtifactRepositoryTarget(),
+		status:          status,
+		everUnconfirmed: everUnconfirmed,
 	}
 }
 
@@ -521,14 +528,22 @@ func (s *Setup) MarkArtifactRepositoryCreateAccepted() {
 
 // MarkArtifactRepositoryCreateFailed clears tentative attempt/accepted state
 // when the server explicitly rejects Create with a 4xx error or the creation
-// LRO reports a terminal failure.
+// LRO reports a terminal failure. If an earlier attempt for this target was
+// already unconfirmed, it falls back to Unconfirmed instead of deleting so a
+// later "already exists" does not claim the repository was pre-existing.
 func (s *Setup) MarkArtifactRepositoryCreateFailed() {
 	if !s.CreatesArtifactRepository() {
 		return
 	}
-	switch s.artifactRepositories[s.BuildRepository()].status {
+	key := s.BuildRepository()
+	rec := s.artifactRepositories[key]
+	switch rec.status {
 	case artifactRepoAttempted, artifactRepoAccepted:
-		delete(s.artifactRepositories, s.BuildRepository())
+		if rec.everUnconfirmed {
+			s.setArtifactRepositoryStatus(artifactRepoUnconfirmed)
+		} else {
+			delete(s.artifactRepositories, key)
+		}
 	}
 }
 
