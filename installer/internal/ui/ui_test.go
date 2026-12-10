@@ -4581,6 +4581,35 @@ func TestFilestoreScreenDefaultsToSkipOnV11AndCleanPreCheckStop(t *testing.T) {
 	if deps.Setup.FilestoreCSIFailed || deps.Setup.FilestoreCSIDeployed {
 		t.Errorf("skip after clean pre-check stop: failed=%v deployed=%v, want both false", deps.Setup.FilestoreCSIFailed, deps.Setup.FilestoreCSIDeployed)
 	}
+
+	// On an existing cluster with the managed addon on, both the #175 warning
+	// and the managed-addon warning / skip label must be shown.
+	deps.Setup.ClusterIsNew = false
+	deps.Setup.ClusterFilestoreAddon = true
+	scrAddon := newFilestoreScreen(deps)
+	viewAddon := scrAddon.View(100)
+	for _, want := range []string{"#175", "managed Filestore CSI driver is on", "keep GKE's managed Filestore CSI driver"} {
+		if !strings.Contains(viewAddon, want) {
+			t.Errorf("Filestore view on v1.1 + managed addon missing %q:\n%s", want, viewAddon)
+		}
+	}
+
+	// Sticky side-effect tracking: if run 1 fails past the pre-check and a
+	// retry hits a clean pre-check stop, skipping must still record
+	// FilestoreCSIFailed so cleanup mentions the Filestore service account.
+	scrSticky := newFilestoreScreen(deps)
+	scrSticky.Update(key("1"))
+	scrSticky.Update(key("enter"))
+	scrSticky.Update(execEvMsg{owner: scrSticky.comp, ev: execx.Event{Done: true, Err: errors.New("deploy.sh failed")}})
+	scrSticky.Update(key("r"))
+	scrSticky.Update(execEvMsg{owner: scrSticky.comp, ev: execx.Event{Line: snapshot.FilestoreNothingChangedLine, Stderr: true}})
+	scrSticky.Update(execEvMsg{owner: scrSticky.comp, ev: execx.Event{Done: true, Err: errors.New("transient kubectl error")}})
+	if scrSticky.Update(key("s")) == nil {
+		t.Fatal("[s] after retry pre-check stop should move on")
+	}
+	if !deps.Setup.FilestoreCSIFailed {
+		t.Fatal("skip after earlier mid-deploy failure + retry pre-check stop lost FilestoreCSIFailed")
+	}
 }
 
 // The upgrade hand-over outgrew one panel line once it exported the

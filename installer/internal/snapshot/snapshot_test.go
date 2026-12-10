@@ -1952,12 +1952,18 @@ func TestCheckUpgrade(t *testing.T) {
 		{"v1.1.0-rc.1", "v1.1.0", true},
 		{"v1.0.0", "v1.1.0", true},
 		{"v1.0.3", "v1.1.0", true},
-		// v1.1+ ate-setup enforces upgradepolicy (>= v1.0.0 source), rejecting
-		// pre-release sources such as v1.0.0-rc.N.
+		// v1.1+ ate-setup enforces upgradepolicy (>= v1.0.0 source, and both
+		// source and target must be vX.Y.Z or vX.Y.Z-rc.N tags).
+		{"v1.1.0-rc.1", "v1.1.0-rc.2", true},
 		{"v1.0.0-rc.1", "v1.1.0-rc.1", false},
 		{"v1.0.0-rc.3", "v1.1.0-rc.1", false},
 		{"v1.0.0-rc.3", "v1.1.0", false},
 		{"v0.6.0", "v1.1.0-rc.1", false},
+		{"substrate-0123456789", "v1.1.0-rc.1", false},
+		{"substrate-0123456789", "v1.1.0", false},
+		{"v1.0.0", "v1.1.0-gke.1", false},
+		{"v1.0.0-gke.1", "v1.1.0-rc.1", false},
+		{"v1.0.0", "v1.1.0-alpha.1", false},
 		{"substrate-0123456789", "substrate-abcdef0123", true},
 		{"substrate-0123456789", "v0.6.1", true},
 		{"v0.6.0", "v0.6.0", false},
@@ -2522,6 +2528,20 @@ exit 0
 func TestFilestoreAPICheckComparesTheOverlayWithTheCluster(t *testing.T) {
 	bin := t.TempDir()
 	fake := `#!/bin/sh
+if [ "$1" = "-n" ] && [ "$3" = "get" ] && [ "$4" = "deployment" ]; then
+  if [ -n "$FAKE_API_IMAGE" ]; then
+    printf '%s' "$FAKE_API_IMAGE"
+    exit 0
+  fi
+  exit 1
+fi
+if [ "$1" = "-n" ] && [ "$3" = "exec" ]; then
+  if [ -n "$FAKE_API_VERSION" ]; then
+    printf '%s\n' "$FAKE_API_VERSION"
+    exit 0
+  fi
+  exit 1
+fi
 if [ "$1" = "get" ] && [ "$2" = "deployment" ]; then
   if [ -n "$FAKE_API_IMAGE" ]; then
     printf '%s' "$FAKE_API_IMAGE"
@@ -2542,7 +2562,7 @@ printf '%s' "$FAKE_SERVED"
 	if err := os.WriteFile(filepath.Join(bin, "kubectl"), []byte(fake), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	runWith := func(apiVersion, served, apiImage, crdErr string) (string, error) {
+	runWith := func(apiVersion, served, apiImage, apiVer, crdErr string) (string, error) {
 		overlay := t.TempDir()
 		manifest := "# Substrate CSIDriverConfig (" + apiVersion + ").\napiVersion: " + apiVersion + "\nkind: CSIDriverConfig\n"
 		if err := os.WriteFile(filepath.Join(overlay, "csi_driver_config.yaml"), []byte(manifest), 0o644); err != nil {
@@ -2554,13 +2574,14 @@ printf '%s' "$FAKE_SERVED"
 			"PATH="+bin+":"+os.Getenv("PATH"),
 			"FAKE_SERVED="+served,
 			"FAKE_API_IMAGE="+apiImage,
+			"FAKE_API_VERSION="+apiVer,
 			"FAKE_CRD_ERR="+crdErr,
 		)
 		out, err := cmd.CombinedOutput()
 		return string(out), err
 	}
 	run := func(apiVersion, served string) (string, error) {
-		return runWith(apiVersion, served, "", "")
+		return runWith(apiVersion, served, "", "", "")
 	}
 
 	out, err := run("ate.dev/v1alpha1", "v1 ")
@@ -2589,7 +2610,7 @@ printf '%s' "$FAKE_SERVED"
 		t.Errorf("a cluster without Substrate installed: err=%v\n%s", err, out)
 	}
 	// Fresh Substrate v1.1+ cluster (source build without v1.1 tag, CRD absent).
-	if out, err := runWith("ate.dev/v1", "", "us-west1-docker.pkg.dev/acme/ate-images/ateapi@sha256:abc", ""); err == nil {
+	if out, err := runWith("ate.dev/v1", "", "us-west1-docker.pkg.dev/acme/ate-images/ateapi@sha256:abc", "", ""); err == nil {
 		t.Fatalf("a fresh Substrate v1.1+ cluster without CSIDriverConfig passed:\n%s", out)
 	} else {
 		for _, want := range []string{
@@ -2604,7 +2625,7 @@ printf '%s' "$FAKE_SERVED"
 	}
 	// Upgraded v1.0.x -> v1.1 cluster: old CSIDriverConfig CRD is still present,
 	// but ate-api-server runs v1.1.0-rc.1 and ignores it.
-	if out, err := runWith("ate.dev/v1", "v1 ", "ghcr.io/agent-substrate/substrate/ateapi:v1.1.0-rc.1@sha256:abc", ""); err == nil {
+	if out, err := runWith("ate.dev/v1", "v1 ", "ghcr.io/agent-substrate/substrate/ateapi:v1.1.0-rc.1@sha256:abc", "", ""); err == nil {
 		t.Fatalf("an upgraded v1.1 cluster with leftover CSIDriverConfig CRD passed:\n%s", out)
 	} else {
 		for _, want := range []string{
@@ -2617,15 +2638,80 @@ printf '%s' "$FAKE_SERVED"
 			}
 		}
 	}
-	// Non-NotFound kubectl error (e.g. RBAC) must surface the real error rather
-	// than misdiagnosing the cluster as Substrate v1.1+.
-	if out, err := runWith("ate.dev/v1", "", "ghcr.io/agent-substrate/substrate/ateapi:v1.0.0", "Error from server (Forbidden): cannot get crds"); err == nil {
-		t.Fatalf("an RBAC failure passed:\n%s", out)
-	} else if !strings.Contains(out, "Forbidden") || strings.Contains(out, "Substrate v1.1") {
-		t.Errorf("RBAC error was misreported:\n%s", out)
+	// Upgraded v1.1+ cluster using a digest ref / custom mirror tag: ateapi --version
+	// still catches v1.1+ even with leftover CSIDriverConfig CRD.
+	if out, err := runWith("ate.dev/v1", "v1 ", "us-west1-docker.pkg.dev/acme/mirror/ateapi:custom@sha256:abc", "ateapi v1.1.0-rc.1 (9b84e8b)", ""); err == nil {
+		t.Fatalf("an upgraded v1.1 cluster with custom image tag passed:\n%s", out)
+	} else if !strings.Contains(out, "cluster runs Substrate v1.1.0-rc.1") || !strings.Contains(out, FilestoreNothingChangedLine) {
+		t.Errorf("custom-tag upgraded v1.1+ failure output:\n%s", out)
+	}
+	// Major versions >= v10 (e.g. v10.0.0) also stop cleanly.
+	if out, err := runWith("ate.dev/v1", "v1 ", "ghcr.io/agent-substrate/substrate/ateapi:v10.0.0", "", ""); err == nil {
+		t.Fatalf("a v10.0.0 cluster with leftover CSIDriverConfig CRD passed:\n%s", out)
+	} else if !strings.Contains(out, "cluster runs Substrate v10.0.0") {
+		t.Errorf("v10.0.0 failure output:\n%s", out)
+	}
+	// Non-NotFound kubectl error (e.g. RBAC or unrelated "not found" like missing
+	// context/plugin) must surface the real error rather than misdiagnosing as v1.1+.
+	for _, errMsg := range []string{
+		"Error from server (Forbidden): cannot get crds",
+		`error: context "missing" not found`,
+	} {
+		if out, err := runWith("ate.dev/v1", "", "ghcr.io/agent-substrate/substrate/ateapi:v1.0.0", "", errMsg); err == nil {
+			t.Fatalf("error %q passed:\n%s", errMsg, out)
+		} else if !strings.Contains(out, errMsg) || strings.Contains(out, "Substrate v1.1") || strings.Contains(out, "has no csidriverconfigs.ate.dev CRD") {
+			t.Errorf("kubectl error %q was misreported:\n%s", errMsg, out)
+		}
 	}
 	if out, err := run("storage.k8s.io/v1", "v1 "); err == nil || !strings.Contains(out, "could not read the CSIDriverConfig apiVersion") {
 		t.Errorf("an overlay whose CSIDriverConfig is not on ate.dev: err=%v\n%s", err, out)
+	}
+}
+
+func TestTargetIsV11OrLater(t *testing.T) {
+	// Managed pin defaults to v1.1.0-rc.1.
+	st := testSetup(t)
+	b := NewBuilder(filepath.Join(t.TempDir(), "substrate-pin"), true)
+	if !TargetIsV11OrLater(b, st) {
+		t.Fatal("managed v1.1.0-rc.1 pin should report TargetIsV11OrLater=true")
+	}
+
+	// Prebuilt v1.0.0 reports false; v1.1.0-rc.1 reports true.
+	stPre := testSetup(t)
+	stPre.ImageRepo, stPre.ImageTag = ReleaseRepo, "v1.0.0"
+	if TargetIsV11OrLater(b, stPre) {
+		t.Fatal("prebuilt v1.0.0 should report TargetIsV11OrLater=false")
+	}
+	stPre.ImageTag = "v1.1.0-rc.1"
+	if !TargetIsV11OrLater(b, stPre) {
+		t.Fatal("prebuilt v1.1.0-rc.1 should report TargetIsV11OrLater=true")
+	}
+
+	// Source build from a non-pin commit resolved with NoCSIDriverConfig=true.
+	bBranch := NewBuilder(filepath.Join(t.TempDir(), "substrate-pin"), true)
+	bBranch.UseSource(Revision{Repo: RepoURL, Commit: strings.Repeat("b", 40), NoCSIDriverConfig: true})
+	if !TargetIsV11OrLater(bBranch, st) {
+		t.Fatal("source revision with NoCSIDriverConfig=true should report TargetIsV11OrLater=true")
+	}
+
+	// Local --substrate-root checkout: detected from generated CRD files on disk.
+	v10Tree := fakeCheckout(t)
+	if err := os.MkdirAll(filepath.Join(v10Tree, GeneratedCRDsDir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(v10Tree, CSIDriverConfigCRD), []byte("kind: CustomResourceDefinition\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if TargetIsV11OrLater(NewBuilder(v10Tree, false), st) {
+		t.Fatal("local v1.0 checkout with CSIDriverConfigCRD should report TargetIsV11OrLater=false")
+	}
+
+	v11Tree := fakeCheckout(t)
+	if err := os.MkdirAll(filepath.Join(v11Tree, GeneratedCRDsDir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if !TargetIsV11OrLater(NewBuilder(v11Tree, false), st) {
+		t.Fatal("local v1.1 checkout without CSIDriverConfigCRD should report TargetIsV11OrLater=true")
 	}
 }
 

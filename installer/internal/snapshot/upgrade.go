@@ -235,31 +235,51 @@ func readInstall(path string) (Install, bool) {
 	return in, true
 }
 
-var releaseVersion = regexp.MustCompile(`^v(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$`)
+var (
+	releaseVersion = regexp.MustCompile(`^v(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$`)
+	rcPrerelease   = regexp.MustCompile(`^rc\.(0|[1-9][0-9]*)$`)
+)
+
+func versionIsV11OrLater(v string) (parsed, isV11 bool) {
+	m := releaseVersion.FindStringSubmatch(v)
+	if m == nil {
+		return false, false
+	}
+	major, _ := strconv.Atoi(m[1])
+	minor, _ := strconv.Atoi(m[2])
+	return true, major > 1 || (major == 1 && minor >= 1)
+}
 
 // CheckUpgrade reports whether the runbook supports moving from installed to
 // next. Per its table, patch releases of one minor can, and from 1.0 so can
 // the next minor. A pre-release such as v1.0.0-rc.1 comes before its release.
-// A version that is not a release, such as a build from source, is only
-// checked for being a different one.
+// For v1.1+ release targets, mirrors upstream ate-setup's upgradepolicy
+// (vX.Y.Z or vX.Y.Z-rc.N tags only, and installed >= v1.0.0).
 func CheckUpgrade(installed, next string) error {
 	if installed == next {
 		return errors.New("the cluster already runs that version")
 	}
 	from, to := releaseVersion.FindStringSubmatch(installed), releaseVersion.FindStringSubmatch(next)
+	n := func(m []string, i int) int { v, _ := strconv.Atoi(m[i]); return v }
+	if to != nil && (n(to, 1) > 1 || (n(to, 1) == 1 && n(to, 2) >= 1)) {
+		// From Substrate v1.1, ate-setup enforces cmd/ate-setup/internal/upgradepolicy:
+		// both source and target must be vX.Y.Z or vX.Y.Z-rc.N tags, and source >= v1.0.0.
+		if to[4] != "" && !rcPrerelease.MatchString(to[4]) {
+			return fmt.Errorf("from Substrate v1.1, target release %q must be a vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-rc.N tag", next)
+		}
+		if from == nil || (from[4] != "" && !rcPrerelease.MatchString(from[4])) {
+			return fmt.Errorf("from Substrate v1.1, upgrades require an installed vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-rc.N release of v1.0.0 or later (got %q)", installed)
+		}
+	}
 	if from == nil || to == nil {
 		return nil
 	}
-	n := func(m []string, i int) int { v, _ := strconv.Atoi(m[i]); return v }
 	major, minor := n(from, 1), n(from, 2)
 	older := cmp.Or(cmp.Compare(n(to, 1), major), cmp.Compare(n(to, 2), minor), cmp.Compare(n(to, 3), n(from, 3)), comparePrerelease(to[4], from[4])) < 0
 	switch {
 	case older:
 		return fmt.Errorf("%s is older than the installed %s; the runbook's rollback covers going back", next, installed)
 	case n(to, 1) > 1 || (n(to, 1) == 1 && n(to, 2) >= 1):
-		// From Substrate v1.1, ate-setup enforces its own upgrade policy
-		// (cmd/ate-setup/internal/upgradepolicy) and rejects any source below
-		// v1.0.0 — including v1.0.0-rc.N pre-releases, which sort before v1.0.0.
 		if major == 0 || (major == 1 && minor == 0 && n(from, 3) == 0 && from[4] != "") {
 			return errors.New("from Substrate v1.1, upgrades require an installed release of v1.0.0 or later (pre-releases such as v1.0.0-rc.N need a reinstall)")
 		}
@@ -280,27 +300,28 @@ func CheckUpgrade(installed, next string) error {
 }
 
 // TargetIsV11OrLater reports whether the Substrate target selected by b and st
-// is a v1.1.0 (including v1.1.0-rc.N) or newer release.
+// is a v1.1+ release (or a source checkout that no longer ships
+// CSIDriverConfigCRD).
 func TargetIsV11OrLater(b *Builder, st *state.Setup) bool {
 	if b == nil || st == nil {
 		return false
 	}
-	var v string
-	switch {
-	case st.Prebuilt():
-		v = imageVersion(st.ImageTag)
-	case b.Managed && b.commit == Commit:
-		v = ReleaseVersion
-	default:
-		return false
+	if st.Prebuilt() {
+		if parsed, v11 := versionIsV11OrLater(imageVersion(st.ImageTag)); parsed {
+			return v11
+		}
 	}
-	m := releaseVersion.FindStringSubmatch(v)
-	if m == nil {
-		return false
+	if known, hasCRD := HasCSIDriverConfigCRD(b.Root); known {
+		return !hasCRD
 	}
-	major, _ := strconv.Atoi(m[1])
-	minor, _ := strconv.Atoi(m[2])
-	return major > 1 || (major == 1 && minor >= 1)
+	if b.noCSIDriverConfig {
+		return true
+	}
+	if b.Managed && b.commit == Commit {
+		_, v11 := versionIsV11OrLater(ReleaseVersion)
+		return v11
+	}
+	return false
 }
 
 // comparePrerelease orders two pre-release suffixes the way semver does: a
