@@ -16,6 +16,7 @@ package snapshot
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -2799,6 +2800,28 @@ printf '%s' "$FAKE_SERVED"
 		}
 	}
 
+	// Empty or whitespace-only command/args output (e.g. missing container name
+	// or broken jsonpath) must surface a distinct inspection error rather than
+	// falsely reporting that ExternalVolumes is disabled.
+	for _, apiArgs := range []string{"", "\n\n\n"} {
+		out, err := runCase(t, fakeOpts{
+			ateMode:  "v11",
+			apiImage: "ghcr.io/agent-substrate/substrate/ateapi:v1.1.0-rc.1",
+			apiArgs:  apiArgs,
+		})
+		if err == nil {
+			t.Fatalf("v1.1+ with empty api_args (%q) passed:\n%s", apiArgs, out)
+		}
+		for _, want := range []string{"could not read ate-api-server command/args", FilestoreNothingChangedLine} {
+			if !strings.Contains(out, want) {
+				t.Errorf("empty api_args (%q) output lacks %q:\n%s", apiArgs, want, out)
+			}
+		}
+		if strings.Contains(out, "is not enabled on this cluster") {
+			t.Errorf("empty api_args (%q) falsely reported ExternalVolumes disabled:\n%s", apiArgs, out)
+		}
+	}
+
 	// Unexpected CsiDriver API probe failure (e.g. PermissionDenied) when
 	// ate-api-server exists surfaces the real error cleanly; when ate-api-server
 	// is NotFound (control plane not installed), prints the control-plane message.
@@ -2963,6 +2986,9 @@ func TestFilestoreAPIArgsJSONPath(t *testing.T) {
 
 	kubectlPath, err := exec.LookPath("kubectl")
 	if err != nil {
+		if os.Getenv("CI") != "" {
+			t.Fatalf("kubectl not on PATH in CI; offline JSONPath evaluation is required: %v", err)
+		}
 		t.Skip("kubectl not on PATH; skipping offline JSONPath evaluation")
 	}
 
@@ -3015,10 +3041,15 @@ spec:
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cmd := exec.Command(kubectlPath, "annotate", "--local", "-f", "-", "substrate-gke.test/check=ok", "-o", "jsonpath="+filestoreAPIArgsJSONPath)
+			cmd.Env = append(os.Environ(), "KUBECONFIG=/dev/null")
 			cmd.Stdin = strings.NewReader(tc.manifest)
-			out, err := cmd.CombinedOutput()
+			out, err := cmd.Output()
 			if err != nil {
-				t.Fatalf("kubectl offline jsonpath failed: %v\n%s", err, out)
+				var ee *exec.ExitError
+				if errors.As(err, &ee) {
+					t.Fatalf("kubectl offline jsonpath failed: %v\n%s", err, ee.Stderr)
+				}
+				t.Fatalf("kubectl offline jsonpath failed: %v", err)
 			}
 			if string(out) != tc.want {
 				t.Errorf("jsonpath output = %q, want %q", string(out), tc.want)

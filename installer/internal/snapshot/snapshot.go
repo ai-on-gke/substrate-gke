@@ -1577,6 +1577,12 @@ if [[ "${has_ate_api}" == "true" ]]; then
     echo "` + FilestoreNothingChangedLine + `" >&2
     exit 1
   fi
+  if [[ -z "${api_args//[[:space:]]/}" ]]; then
+    echo "error: could not read ate-api-server command/args from deployment/ate-api-server to verify the ExternalVolumes preview gate (no container named ate-api-server or empty args)." >&2
+    emitted_nothing_changed=true
+    echo "` + FilestoreNothingChangedLine + `" >&2
+    exit 1
+  fi
   has_ext_vol=false
   prev_flag=false
   while IFS= read -r arg; do
