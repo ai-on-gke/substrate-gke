@@ -3147,3 +3147,16 @@ func TestClusterStepsUseTheInstallersKubeconfig(t *testing.T) {
 		t.Errorf("GetCredentialsCommand = %q, want %q", got, want)
 	}
 }
+
+// The ExternalVolumes pre-check reads the ate-api-server command and args with
+// two jsonpath range loops. `{.}` renders the empty string inside a range, so
+// the check saw no --preview gate on every real cluster and refused to install
+// (ai-on-gke/substrate-gke#183). `{@}` prints the current element.
+func TestFilestoreAPICheckUsesJSONPathCurrentNode(t *testing.T) {
+	if strings.Contains(filestoreAPICheck, `{.}`) {
+		t.Errorf("filestoreAPICheck still uses {.} in a jsonpath query:\n%s", filestoreAPICheck)
+	}
+	if got, want := strings.Count(filestoreAPICheck, `}{@}`), 2; got != want {
+		t.Errorf("filestoreAPICheck has %d jsonpath range loops printing {@}, want %d", got, want)
+	}
+}

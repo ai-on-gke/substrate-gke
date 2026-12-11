@@ -1562,7 +1562,7 @@ fi
 if [[ "${has_ate_api}" == "true" ]]; then
   api_args_err_file=$(mktemp "${TMP_DIR:-/tmp}/filestore-apiserver.XXXXXX")
   api_args_rc=0
-  api_args=$(kubectl -n ate-system get deployment ate-api-server -o jsonpath='{range .spec.template.spec.containers[?(@.name=="ate-api-server")].command[*]}{.}{"\n"}{end}{range .spec.template.spec.containers[?(@.name=="ate-api-server")].args[*]}{.}{"\n"}{end}' 2>"${api_args_err_file}") || api_args_rc=$?
+  api_args=$(kubectl -n ate-system get deployment ate-api-server -o jsonpath='{range .spec.template.spec.containers[?(@.name=="ate-api-server")].command[*]}{@}{"\n"}{end}{range .spec.template.spec.containers[?(@.name=="ate-api-server")].args[*]}{@}{"\n"}{end}' 2>"${api_args_err_file}") || api_args_rc=$?
   api_args_err=$(cat "${api_args_err_file}")
   rm -f "${api_args_err_file}"
   if [[ "${api_args_rc}" -ne 0 ]]; then
