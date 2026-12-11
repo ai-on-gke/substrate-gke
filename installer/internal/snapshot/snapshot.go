@@ -1510,6 +1510,11 @@ const FilestoreAddonOffLine = "The managed GKE Filestore CSI Driver addon is off
 // wizard can distinguish a clean pre-check stop from a mid-deploy failure.
 const FilestoreNothingChangedLine = "Nothing was changed: no IAM binding was granted and the managed Filestore addon was left as it is."
 
+// filestoreAPIArgsJSONPath extracts every element of command and args from the
+// ate-api-server container. In kubectl JSONPath, {@} prints the current range
+// element; {.} evaluates to empty string (#183).
+const filestoreAPIArgsJSONPath = `{range .spec.template.spec.containers[?(@.name=="ate-api-server")].command[*]}{@}{"\n"}{end}{range .spec.template.spec.containers[?(@.name=="ate-api-server")].args[*]}{@}{"\n"}{end}`
+
 // filestoreAPICheck runs in the overlay directory, before anything is changed.
 // On Substrate v1.1+ (probed via `kubectl ate get csi-drivers -o json`, matching
 // deploy.sh), it verifies that ate-api-server has the ExternalVolumes preview
@@ -1562,12 +1567,18 @@ fi
 if [[ "${has_ate_api}" == "true" ]]; then
   api_args_err_file=$(mktemp "${TMP_DIR:-/tmp}/filestore-apiserver.XXXXXX")
   api_args_rc=0
-  api_args=$(kubectl -n ate-system get deployment ate-api-server -o jsonpath='{range .spec.template.spec.containers[?(@.name=="ate-api-server")].command[*]}{.}{"\n"}{end}{range .spec.template.spec.containers[?(@.name=="ate-api-server")].args[*]}{.}{"\n"}{end}' 2>"${api_args_err_file}") || api_args_rc=$?
+  api_args=$(kubectl -n ate-system get deployment ate-api-server -o jsonpath='` + filestoreAPIArgsJSONPath + `' 2>"${api_args_err_file}") || api_args_rc=$?
   api_args_err=$(cat "${api_args_err_file}")
   rm -f "${api_args_err_file}"
   if [[ "${api_args_rc}" -ne 0 ]]; then
     echo "error: failed to inspect deployment/ate-api-server to verify the ExternalVolumes preview gate:" >&2
     printf '%s\n' "${api_args_err}" >&2
+    emitted_nothing_changed=true
+    echo "` + FilestoreNothingChangedLine + `" >&2
+    exit 1
+  fi
+  if [[ -z "${api_args//[[:space:]]/}" ]]; then
+    echo "error: could not read ate-api-server command/args from deployment/ate-api-server to verify the ExternalVolumes preview gate (no container named ate-api-server or empty args)." >&2
     emitted_nothing_changed=true
     echo "` + FilestoreNothingChangedLine + `" >&2
     exit 1

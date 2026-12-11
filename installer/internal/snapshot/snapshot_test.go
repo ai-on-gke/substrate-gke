@@ -16,6 +16,7 @@ package snapshot
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -2799,6 +2800,28 @@ printf '%s' "$FAKE_SERVED"
 		}
 	}
 
+	// Empty or whitespace-only command/args output (e.g. missing container name
+	// or broken jsonpath) must surface a distinct inspection error rather than
+	// falsely reporting that ExternalVolumes is disabled.
+	for _, apiArgs := range []string{"", "\n\n\n"} {
+		out, err := runCase(t, fakeOpts{
+			ateMode:  "v11",
+			apiImage: "ghcr.io/agent-substrate/substrate/ateapi:v1.1.0-rc.1",
+			apiArgs:  apiArgs,
+		})
+		if err == nil {
+			t.Fatalf("v1.1+ with empty api_args (%q) passed:\n%s", apiArgs, out)
+		}
+		for _, want := range []string{"could not read ate-api-server command/args", FilestoreNothingChangedLine} {
+			if !strings.Contains(out, want) {
+				t.Errorf("empty api_args (%q) output lacks %q:\n%s", apiArgs, want, out)
+			}
+		}
+		if strings.Contains(out, "is not enabled on this cluster") {
+			t.Errorf("empty api_args (%q) falsely reported ExternalVolumes disabled:\n%s", apiArgs, out)
+		}
+	}
+
 	// Unexpected CsiDriver API probe failure (e.g. PermissionDenied) when
 	// ate-api-server exists surfaces the real error cleanly; when ate-api-server
 	// is NotFound (control plane not installed), prints the control-plane message.
@@ -2948,6 +2971,90 @@ exit 1
 	}
 	if out, err := runCase(t, fakeOpts{omitManifest: true, served: "v1 "}); err == nil || !strings.Contains(out, "could not read the CSIDriverConfig apiVersion") || !strings.Contains(out, FilestoreNothingChangedLine) {
 		t.Errorf("a missing csi_driver_config.yaml must still emit FilestoreNothingChangedLine: err=%v\n%s", err, out)
+	}
+}
+
+func TestFilestoreAPIArgsJSONPath(t *testing.T) {
+	// Guard against the kubectl JSONPath pitfall where {.} inside {range ...[*]}
+	// evaluates to empty string instead of the current element ({@}). See #183.
+	if strings.Contains(filestoreAPIArgsJSONPath, "{.}") {
+		t.Fatalf("filestoreAPIArgsJSONPath uses {.} instead of {@}: %s", filestoreAPIArgsJSONPath)
+	}
+	if !strings.Contains(filestoreAPIArgsJSONPath, "{@}") {
+		t.Fatalf("filestoreAPIArgsJSONPath does not use {@}: %s", filestoreAPIArgsJSONPath)
+	}
+
+	kubectlPath, err := exec.LookPath("kubectl")
+	if err != nil {
+		if os.Getenv("CI") != "" {
+			t.Fatalf("kubectl not on PATH in CI; offline JSONPath evaluation is required: %v", err)
+		}
+		t.Skip("kubectl not on PATH; skipping offline JSONPath evaluation")
+	}
+
+	for _, tc := range []struct {
+		name     string
+		manifest string
+		want     string
+	}{
+		{
+			name: "args only with sidecar container ignored",
+			manifest: `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ate-api-server
+  namespace: ate-system
+spec:
+  template:
+    spec:
+      containers:
+      - name: ate-api-server
+        args:
+        - --port=8080
+        - --preview=ExternalVolumes
+      - name: sidecar
+        args:
+        - --preview=ALL
+`,
+			want: "--port=8080\n--preview=ExternalVolumes\n",
+		},
+		{
+			name: "command and args both populated",
+			manifest: `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ate-api-server
+  namespace: ate-system
+spec:
+  template:
+    spec:
+      containers:
+      - name: ate-api-server
+        command:
+        - /ko-app/ateapi
+        - --preview=ExternalVolumes
+        args:
+        - --port=8080
+`,
+			want: "/ko-app/ateapi\n--preview=ExternalVolumes\n--port=8080\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := exec.Command(kubectlPath, "annotate", "--local", "-f", "-", "substrate-gke.test/check=ok", "-o", "jsonpath="+filestoreAPIArgsJSONPath)
+			cmd.Env = append(os.Environ(), "KUBECONFIG=/dev/null")
+			cmd.Stdin = strings.NewReader(tc.manifest)
+			out, err := cmd.Output()
+			if err != nil {
+				var ee *exec.ExitError
+				if errors.As(err, &ee) {
+					t.Fatalf("kubectl offline jsonpath failed: %v\n%s", err, ee.Stderr)
+				}
+				t.Fatalf("kubectl offline jsonpath failed: %v", err)
+			}
+			if string(out) != tc.want {
+				t.Errorf("jsonpath output = %q, want %q", string(out), tc.want)
+			}
+		})
 	}
 }
 
