@@ -2951,6 +2951,82 @@ exit 1
 	}
 }
 
+func TestFilestoreAPIArgsJSONPath(t *testing.T) {
+	// Guard against the kubectl JSONPath pitfall where {.} inside {range ...[*]}
+	// evaluates to empty string instead of the current element ({@}). See #183.
+	if strings.Contains(filestoreAPIArgsJSONPath, "{.}") {
+		t.Fatalf("filestoreAPIArgsJSONPath uses {.} instead of {@}: %s", filestoreAPIArgsJSONPath)
+	}
+	if !strings.Contains(filestoreAPIArgsJSONPath, "{@}") {
+		t.Fatalf("filestoreAPIArgsJSONPath does not use {@}: %s", filestoreAPIArgsJSONPath)
+	}
+
+	kubectlPath, err := exec.LookPath("kubectl")
+	if err != nil {
+		t.Skip("kubectl not on PATH; skipping offline JSONPath evaluation")
+	}
+
+	for _, tc := range []struct {
+		name     string
+		manifest string
+		want     string
+	}{
+		{
+			name: "args only with sidecar container ignored",
+			manifest: `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ate-api-server
+  namespace: ate-system
+spec:
+  template:
+    spec:
+      containers:
+      - name: ate-api-server
+        args:
+        - --port=8080
+        - --preview=ExternalVolumes
+      - name: sidecar
+        args:
+        - --preview=ALL
+`,
+			want: "--port=8080\n--preview=ExternalVolumes\n",
+		},
+		{
+			name: "command and args both populated",
+			manifest: `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ate-api-server
+  namespace: ate-system
+spec:
+  template:
+    spec:
+      containers:
+      - name: ate-api-server
+        command:
+        - /ko-app/ateapi
+        - --preview=ExternalVolumes
+        args:
+        - --port=8080
+`,
+			want: "/ko-app/ateapi\n--preview=ExternalVolumes\n--port=8080\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := exec.Command(kubectlPath, "annotate", "--local", "-f", "-", "substrate-gke.test/check=ok", "-o", "jsonpath="+filestoreAPIArgsJSONPath)
+			cmd.Stdin = strings.NewReader(tc.manifest)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("kubectl offline jsonpath failed: %v\n%s", err, out)
+			}
+			if string(out) != tc.want {
+				t.Errorf("jsonpath output = %q, want %q", string(out), tc.want)
+			}
+		})
+	}
+}
+
 func TestExternalVolumesEnabled(t *testing.T) {
 	for _, tc := range []struct {
 		env  string
