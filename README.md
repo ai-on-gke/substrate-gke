@@ -142,7 +142,7 @@ points at them. How it stages them depends on the Substrate tree:
 - **Up to v1.0.0-rc.1**: upstream's `hack/install-microvm-deps.sh --install` assembles
   the assets for amd64 and uploads them under `kata-assets/` in `<bucket>-assets`.
 - **From [agent-substrate/substrate#2092](https://github.com/agent-substrate/substrate/pull/2092)
-  on** (v1.0.0-rc.2 and later, v1.1.0-rc.1 being the current pin, and upstream `main`,
+  on** (v1.0.0-rc.2 and later, v1.1.0 being the current pin, and upstream `main`,
   `release-1.0`, and `release-1.1`): `ate-setup deploy sandboxconfig` with
   `ATE_INSTALL_SANDBOX_CLASSES=gvisor,microvm` downloads the assets for both amd64 and
   arm64 and uploads them with `gcloud` to `<bucket>-assets` under
@@ -326,7 +326,7 @@ kubectl label namespace <namespace> ate.dev/api-access=true
 The label only opens the network path: `ate-api-server` still authenticates and authorizes
 every request. `kubectl ate` without `--endpoint` is not affected, from your machine or from
 a pod: it reaches the API through a port forward, which the NetworkPolicy does not see.
-Upstream's [authentication guide](https://github.com/agent-substrate/substrate/blob/v1.1.0-rc.1/docs/guides/authentication.md)
+Upstream's [authentication guide](https://github.com/agent-substrate/substrate/blob/v1.1.0/docs/guides/authentication.md)
 covers how an in-cluster client authenticates and verifies the server's certificate.
 
 ## Where the images come from
@@ -336,7 +336,7 @@ The images step chooses between two ways of getting the Substrate control-plane 
 | | **Pre-built images** | **Build from source** |
 |---|---|---|
 | **You provide** | Registry and tag (required), and the commit the images were built from | A revision: branch, tag, or full commit SHA |
-| **Default value** | Registry `ghcr.io/agent-substrate/substrate` and tag `v1.1.0-rc.1`, the pin's release; the commit defaults to the pin, upstream's [`v1.1.0-rc.1`](https://github.com/agent-substrate/substrate/releases/tag/v1.1.0-rc.1) tag | The pin, upstream's [`v1.1.0-rc.1`](https://github.com/agent-substrate/substrate/releases/tag/v1.1.0-rc.1) tag |
+| **Default value** | Registry `ghcr.io/agent-substrate/substrate` and tag `v1.1.0`, the pin's release; the commit defaults to the pin, upstream's [`v1.1.0`](https://github.com/agent-substrate/substrate/releases/tag/v1.1.0) tag | The pin, upstream's [`v1.1.0`](https://github.com/agent-substrate/substrate/releases/tag/v1.1.0) tag |
 | **Needs a registry of yours?** | No — pull-only | Yes — built with [ko](https://ko.build) and pushed there |
 | **Best for** | Images already published for the commit you install | No published images, or a branch or commit of your own |
 
