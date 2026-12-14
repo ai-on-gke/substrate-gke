@@ -402,7 +402,7 @@ func TestInstallMicroVMDepsTargetsTheChosenCluster(t *testing.T) {
 
 // Runs the branch the micro-VM staging step takes under real bash, with go
 // and the script stubbed, in a tree with upstream's shell installer (up to
-// v1.0.0-rc.1) and one without it (the pinned v1.1.0-rc.1, from
+// v1.0.0-rc.1) and one without it (the pinned v1.1.0, from
 // agent-substrate/substrate#2092 on).
 func TestInstallMicroVMDepsBranchesOnTheTree(t *testing.T) {
 	b := NewBuilder(fakeCheckout(t), false)
@@ -459,7 +459,7 @@ func TestInstallMicroVMDepsBranchesOnTheTree(t *testing.T) {
 	}
 }
 
-// The dry run replays the path the pinned Commit takes. v1.1.0-rc.1 is past
+// The dry run replays the path the pinned Commit takes. v1.1.0 is past
 // agent-substrate/substrate#2092, so it must announce ate-setup, with the
 // image flags of a pre-built install, print the phases the checklist keys
 // off (see steps.MicroVMDeps), and never mention the script.
@@ -3083,11 +3083,11 @@ func TestExternalVolumesEnabled(t *testing.T) {
 }
 
 func TestTargetIsV11OrLater(t *testing.T) {
-	// Managed pin defaults to v1.1.0-rc.1.
+	// Managed pin defaults to v1.1.0.
 	st := testSetup(t)
 	b := NewBuilder(filepath.Join(t.TempDir(), "substrate-pin"), true)
 	if !TargetIsV11OrLater(b, st) {
-		t.Fatal("managed v1.1.0-rc.1 pin should report TargetIsV11OrLater=true")
+		t.Fatal("managed v1.1.0 pin should report TargetIsV11OrLater=true")
 	}
 
 	// Prebuilt v1.0.0 reports false; v1.1.0-rc.1 reports true.
