@@ -167,6 +167,46 @@ func TestSummaryDoesNotPointAtTheRemovedCache(t *testing.T) {
 	}
 }
 
+// The summary's router section is for an install that has the router. A
+// gateway the run left out is named under a heading of its own.
+func TestSummaryNamesTheSkippedGateways(t *testing.T) {
+	const (
+		routerSection = "Reaching actors through the ingress router"
+		skipSection   = "Gateways left out"
+		routerGone    = "atenet-router is not installed"
+		egressGone    = "atenet-egress and the bundled credential provider are not installed"
+	)
+	root := filepath.Join(t.TempDir(), "substrate-4a2cb262dd62")
+	for _, tc := range []struct {
+		name           string
+		router, egress bool
+		want, wantNot  []string
+	}{
+		{"both installed", false, false, []string{routerSection}, []string{skipSection, routerGone, egressGone}},
+		{"router skipped", true, false, []string{skipSection, routerGone}, []string{routerSection, egressGone}},
+		{"egress skipped", false, true, []string{routerSection, skipSection, egressGone}, []string{routerGone}},
+		{"both skipped", true, true, []string{skipSection, routerGone, egressGone}, []string{routerSection}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := state.NewSetup()
+			st.NoAtenetRouter, st.NoAtenetEgress = tc.router, tc.egress
+			out := captureStdout(t, func() {
+				printSummary(&ui.App{Completed: true}, &ui.Deps{Setup: st, Builder: snapshot.NewBuilder(root, true)}, true)
+			})
+			for _, want := range tc.want {
+				if !strings.Contains(out, want) {
+					t.Errorf("summary lacks %q:\n%s", want, out)
+				}
+			}
+			for _, not := range tc.wantNot {
+				if strings.Contains(out, not) {
+					t.Errorf("summary says %q:\n%s", not, out)
+				}
+			}
+		})
+	}
+}
+
 // A pre-built install builds nothing, so its summary must not say the tree
 // was fetched to build images; a source build's must.
 func TestSummarySaysWhyTheTreeWasFetched(t *testing.T) {

@@ -306,6 +306,80 @@ func TestCompleteScreenShowsDemoStepsOnlyWhenDeployed(t *testing.T) {
 	}
 }
 
+// The control-plane step and the completion screen name only the gateways
+// the run installs, and name the variable that left one out.
+func TestScreensNameOnlyTheInstalledGateways(t *testing.T) {
+	t.Setenv("ATE_CREDENTIAL_PROVIDER", "")
+	const (
+		provider   = "Egress credential provider:"
+		allowlist  = "Ingress router allowlist:"
+		noRouter   = "Ingress router: skipped (" + snapshot.NoAtenetRouterEnv + ")"
+		noEgress   = "Egress gateway: skipped (" + snapshot.NoAtenetEgressEnv + ")"
+		routerNote = "The ingress router admits only clients"
+		routerGone = "atenet-router is not installed (" + snapshot.NoAtenetRouterEnv + ")"
+		egressGone = "atenet-egress and the bundled credential provider are not installed (" + snapshot.NoAtenetEgressEnv + ")"
+	)
+	for _, tc := range []struct {
+		name           string
+		router, egress bool // the skips
+		// What the control-plane step and the completion screen say, and
+		// what they must not.
+		deploy, deployNot     []string
+		complete, completeNot []string
+	}{
+		{
+			name:   "both installed",
+			deploy: []string{"controller, atenet, and atelet", "controller, atenet, atelet", provider, allowlist}, deployNot: []string{"skipped"},
+			complete: []string{routerNote, routerAuthDoc}, completeNot: []string{"not installed"},
+		},
+		{
+			name: "router skipped", router: true,
+			deploy: []string{"controller, atenet-egress, and atelet", "controller, atenet-egress, atelet", provider, noRouter}, deployNot: []string{allowlist, noEgress},
+			complete: []string{routerGone}, completeNot: []string{routerNote, routerAuthDoc, egressGone},
+		},
+		{
+			name: "egress skipped", egress: true,
+			deploy: []string{"controller, atenet-router, and atelet", "controller, atenet-router, atelet", allowlist, noEgress}, deployNot: []string{provider, noRouter},
+			complete: []string{routerNote, routerAuthDoc, egressGone}, completeNot: []string{routerGone},
+		},
+		{
+			name: "both skipped", router: true, egress: true,
+			deploy: []string{"controller, and atelet", "controller, atelet", noRouter, noEgress}, deployNot: []string{provider, allowlist},
+			complete: []string{routerGone, egressGone}, completeNot: []string{routerNote, routerAuthDoc},
+		},
+	} {
+		for _, prebuilt := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, prebuilt=%v", tc.name, prebuilt), func(t *testing.T) {
+				deps := &Deps{Setup: state.NewSetup(), Runner: execx.DryRun{Delay: time.Millisecond}, Builder: snapshot.NewBuilder(t.TempDir(), false)}
+				deps.Setup.NoAtenetRouter, deps.Setup.NoAtenetEgress = tc.router, tc.egress
+				if prebuilt {
+					deps.Setup.ImageRepo, deps.Setup.ImageTag = testImageRepo, testImageTag
+				}
+				for _, scr := range []struct {
+					name      string
+					view      string
+					want, not []string
+				}{
+					{"control-plane step", newControlPlaneScreen(deps).View(120), tc.deploy, tc.deployNot},
+					{"completion screen", newCompleteScreen(deps).View(120), tc.complete, tc.completeNot},
+				} {
+					view := flat(scr.view)
+					for _, want := range scr.want {
+						if !strings.Contains(view, want) {
+							t.Errorf("%s lacks %q:\n%s", scr.name, want, view)
+						}
+					}
+					for _, not := range scr.not {
+						if strings.Contains(view, not) {
+							t.Errorf("%s says %q:\n%s", scr.name, not, view)
+						}
+					}
+				}
+			})
+		}
+	}
+}
+
 // TestViewsRenderAtEveryStep guards against panics in any screen's View.
 func TestViewsRenderAtEveryStep(t *testing.T) {
 	deps := &Deps{

@@ -405,8 +405,14 @@ func printSummary(app *ui.App, deps *ui.Deps, cleaned bool) {
 	// The wizard's panel links to the router's documentation as a terminal
 	// hyperlink, which not every terminal opens; the URL is printed here in
 	// full, where it can be copied.
-	section("Reaching actors through the ingress router")
-	note(b.RouterNote(st))
+	if !st.NoAtenetRouter {
+		section("Reaching actors through the ingress router")
+		note(b.RouterNote(st))
+	}
+	if skipped := snapshot.SkippedGatewayNotes(st); len(skipped) > 0 {
+		section("Gateways left out")
+		note(skipped...)
+	}
 }
 
 // needsTerminal returns the refusal to print when the wizard cannot run

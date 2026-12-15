@@ -714,6 +714,19 @@ func treeKnowsSkips(st *state.Setup) string {
 // a skip the caller exports fails that check beside an exported allowlist.
 const gatewaySkipsOff = NoAtenetRouterEnv + "=false " + NoAtenetEgressEnv + "=false"
 
+// SkippedGatewayNotes says which built-in gateways st leaves out, one line
+// each, for the completion screen and the exit summary.
+func SkippedGatewayNotes(st *state.Setup) []string {
+	var notes []string
+	if st.NoAtenetRouter {
+		notes = append(notes, "atenet-router is not installed ("+NoAtenetRouterEnv+"), so this install has no ingress router.")
+	}
+	if st.NoAtenetEgress {
+		notes = append(notes, "atenet-egress and the bundled credential provider are not installed ("+NoAtenetEgressEnv+").")
+	}
+	return notes
+}
+
 // HasEnvoyDockerfile reports whether the Substrate tree at root builds the
 // envoy-dataplane image, which 0.2 and later do.
 func HasEnvoyDockerfile(root string) bool {
@@ -1148,6 +1161,9 @@ func (b *Builder) DeployAteSystem(st *state.Setup) execx.Spec {
 			"Building go.ate.dev/substrate/cmd/atelet",
 		)
 	}
+	if !st.NoAtenetEgress {
+		sim = append(sim, "[step]: deploy_k8s_credential_provider")
+	}
 	return execx.Spec{
 		Label:   "ate-setup deploy ate-system",
 		Display: "go run ./cmd/ate-setup deploy ate-system" + display,
@@ -1155,7 +1171,6 @@ func (b *Builder) DeployAteSystem(st *state.Setup) execx.Spec {
 			b.withOverlay(cordonLines(st)+"go run ./cmd/ate-setup deploy ate-system"+argv+placementLines(st))),
 		Env: append(b.controlPlaneEnv(st), sandboxClassesEnv(state.SandboxGVisor)),
 		SimLines: append(sim,
-			"[step]: deploy_k8s_credential_provider",
 			"[step]: Waiting for ATE system components to be ready...",
 			`deployment "ate-api-server" successfully rolled out`,
 			`daemon set "atelet" successfully rolled out`,
@@ -1998,7 +2013,7 @@ func (b *Builder) EnableAutoscaling(st *state.Setup) execx.Spec {
 func (b *Builder) Verify(st *state.Setup) execx.Spec {
 	lines := append([]string{"set -euo pipefail"}, kubeconfigLines(st.ProjectID, st.ClusterName, st.Zone)...)
 	lines = append(lines, "kubectl get pods -n ate-system")
-	return execx.Spec{
+	spec := execx.Spec{
 		Label:   "verify ate-system",
 		Display: "kubectl get pods -n ate-system",
 		Argv:    []string{"bash", "-c", strings.Join(lines, "\n")},
@@ -2011,4 +2026,8 @@ func (b *Builder) Verify(st *state.Setup) execx.Spec {
 			"postgres-0                        1/1     Running   0          3m",
 		},
 	}
+	if st.NoAtenetRouter {
+		spec.SimLines = slices.DeleteFunc(spec.SimLines, func(line string) bool { return strings.HasPrefix(line, "atenet-router") })
+	}
+	return spec
 }

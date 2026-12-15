@@ -231,7 +231,7 @@ type controlPlaneScreen struct {
 func newControlPlaneScreen(deps *Deps) *controlPlaneScreen {
 	return &controlPlaneScreen{
 		deps: deps,
-		comp: newExecComp(deps.Runner, deps.Builder.DeployAteSystem(deps.Setup), steps.Deploy(deps.Setup.Prebuilt()), deps.LogPath),
+		comp: newExecComp(deps.Runner, deps.Builder.DeployAteSystem(deps.Setup), steps.Deploy(deps.Setup.Prebuilt(), atenetInstalled(deps.Setup)), deps.LogPath),
 	}
 }
 
@@ -279,12 +279,21 @@ func (s *controlPlaneScreen) Update(msg tea.Msg) tea.Cmd {
 func (s *controlPlaneScreen) View(w int) string {
 	var b strings.Builder
 	b.WriteString(theme.Title.Render("Turn on Substrate") + "\n")
-	subtitle := "Builds the control-plane images from the substrate checkout with ko and\ninstalls CRDs, the API server, controller, atenet, and atelet."
+	atenet := atenetInstalled(s.deps.Setup)
+	subtitle := "Builds the control-plane images from the substrate checkout with ko and\ninstalls CRDs, the API server, controller, " + atenet + "and atelet."
 	if s.deps.Setup.Prebuilt() {
-		subtitle = "Installs CRDs, the API server, controller, atenet, and atelet from\n" + s.deps.Setup.ImageSummary() + "."
+		subtitle = "Installs CRDs, the API server, controller, " + atenet + "and atelet from\n" + s.deps.Setup.ImageSummary() + "."
 	}
-	subtitle += "\nEgress credential provider: " + snapshot.CredentialProvider() + " (set ATE_CREDENTIAL_PROVIDER to change it)."
-	subtitle += "\nIngress router allowlist: " + snapshot.IngressAllowlistSummary(s.deps.Setup) + "."
+	if s.deps.Setup.NoAtenetEgress {
+		subtitle += "\nEgress gateway: skipped (" + snapshot.NoAtenetEgressEnv + ")."
+	} else {
+		subtitle += "\nEgress credential provider: " + snapshot.CredentialProvider() + " (set ATE_CREDENTIAL_PROVIDER to change it)."
+	}
+	if s.deps.Setup.NoAtenetRouter {
+		subtitle += "\nIngress router: skipped (" + snapshot.NoAtenetRouterEnv + ")."
+	} else {
+		subtitle += "\nIngress router allowlist: " + snapshot.IngressAllowlistSummary(s.deps.Setup) + "."
+	}
 	b.WriteString(theme.Subtle.Render(subtitle) + "\n\n")
 	b.WriteString(s.comp.view(w))
 
@@ -297,6 +306,21 @@ func (s *controlPlaneScreen) View(w int) string {
 		b.WriteString("\n" + theme.Good.Render("The Substrate control plane is running. Press [enter] to continue."))
 	}
 	return b.String()
+}
+
+// atenetInstalled names the atenet gateways the control-plane deploy installs,
+// as an item of the subtitle's and the checklist's lists: "atenet" for both,
+// the one that is left when the other is skipped, and nothing when both are.
+func atenetInstalled(st *state.Setup) string {
+	switch {
+	case st.NoAtenetRouter && st.NoAtenetEgress:
+		return ""
+	case st.NoAtenetRouter:
+		return "atenet-egress, "
+	case st.NoAtenetEgress:
+		return "atenet-router, "
+	}
+	return "atenet, "
 }
 
 // ─── Choose your sandbox runtime ───────────────────────────────────────────
@@ -1278,13 +1302,18 @@ func (s *completeScreen) View(w int) string {
 			next += "\n" + command(cmd)
 		}
 	}
-	// Wrapped to the panel, or Bubble Tea's renderer cuts it at the edge.
-	next += "\n" + theme.Subtle.Width(textW).Render(s.deps.Builder.RouterNoteLead(st))
-	// The link on a line of its own, as a terminal hyperlink: the full URL
-	// is longer than the panel and, wrapped, split at every slash and hyphen
-	// into something no terminal could open. The exit summary prints it in
-	// full.
-	next += "\n" + theme.Subtle.Render(termenv.Hyperlink(s.deps.Builder.RouterAuthURL(), routerAuthDoc)) + theme.Fainted.Render(" (full link printed on exit)")
+	if !st.NoAtenetRouter {
+		// Wrapped to the panel, or Bubble Tea's renderer cuts it at the edge.
+		next += "\n" + theme.Subtle.Width(textW).Render(s.deps.Builder.RouterNoteLead(st))
+		// The link on a line of its own, as a terminal hyperlink: the full URL
+		// is longer than the panel and, wrapped, split at every slash and hyphen
+		// into something no terminal could open. The exit summary prints it in
+		// full.
+		next += "\n" + theme.Subtle.Render(termenv.Hyperlink(s.deps.Builder.RouterAuthURL(), routerAuthDoc)) + theme.Fainted.Render(" (full link printed on exit)")
+	}
+	for _, note := range snapshot.SkippedGatewayNotes(st) {
+		next += "\n" + theme.Subtle.Width(textW).Render(note)
+	}
 	b.WriteString("\n" + theme.AccentPanel.Width(panelWidth).Render(next))
 	return b.String()
 }

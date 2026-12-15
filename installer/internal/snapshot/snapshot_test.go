@@ -634,6 +634,34 @@ func TestSpecsBlankAnInheritedKubectlContext(t *testing.T) {
 	}
 }
 
+// A dry run leaves out the lines of a skipped gateway: no step for the
+// credential provider without atenet-egress, and no atenet-router pod
+// without the router.
+func TestDryRunFollowsTheGatewaySkips(t *testing.T) {
+	b := NewBuilder(fakeCheckout(t), false)
+	for _, tc := range []struct {
+		name           string
+		router, egress bool
+	}{
+		{"neither", false, false},
+		{"router", true, false},
+		{"egress", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := testSetup(t)
+			st.NoAtenetRouter, st.NoAtenetEgress = tc.router, tc.egress
+			deploy := strings.Join(b.DeployAteSystem(st).SimLines, "\n")
+			if got := strings.Contains(deploy, "deploy_k8s_credential_provider"); got == tc.egress {
+				t.Errorf("deploy prints the credential provider step: %v, with the egress skip %v:\n%s", got, tc.egress, deploy)
+			}
+			pods := strings.Join(b.Verify(st).SimLines, "\n")
+			if got := strings.Contains(pods, "atenet-router-"); got == tc.router {
+				t.Errorf("verify lists an atenet-router pod: %v, with the router skip %v:\n%s", got, tc.router, pods)
+			}
+		})
+	}
+}
+
 func TestDeployDemoMicroVMAndNextSteps(t *testing.T) {
 	st := testSetup(t)
 	st.SandboxClass = state.SandboxMicroVM
