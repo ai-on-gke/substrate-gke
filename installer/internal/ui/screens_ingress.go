@@ -43,7 +43,7 @@ type ingressScreen struct {
 
 func newIngressScreen(deps *Deps) *ingressScreen {
 	s := &ingressScreen{deps: deps}
-	if deps.Setup.DemoMode {
+	if !s.asksForSPIFFEIDs() {
 		return s
 	}
 	value := strings.Join(deps.Setup.IngressAllowedSPIFFEIDs, ",")
@@ -56,17 +56,23 @@ func newIngressScreen(deps *Deps) *ingressScreen {
 	return s
 }
 
+// asksForSPIFFEIDs reports whether the step has a field for the user to
+// fill. A demo run sets the allowlist itself.
+func (s *ingressScreen) asksForSPIFFEIDs() bool {
+	return !s.deps.Setup.DemoMode
+}
+
 func (s *ingressScreen) Init() tea.Cmd {
-	if s.deps.Setup.DemoMode {
+	if !s.asksForSPIFFEIDs() {
 		return nil
 	}
 	return tea.Batch(s.field.Focus(), textinput.Blink)
 }
 
-func (s *ingressScreen) CapturesText() bool { return !s.deps.Setup.DemoMode }
+func (s *ingressScreen) CapturesText() bool { return s.asksForSPIFFEIDs() }
 
 func (s *ingressScreen) Hints() []Hint {
-	if s.deps.Setup.DemoMode {
+	if !s.asksForSPIFFEIDs() {
 		return []Hint{{"enter", "continue"}, {"b", "back"}}
 	}
 	return []Hint{{"enter", "confirm"}, {"esc", "back"}}
@@ -74,7 +80,7 @@ func (s *ingressScreen) Hints() []Hint {
 
 func (s *ingressScreen) Update(msg tea.Msg) tea.Cmd {
 	key, ok := msg.(tea.KeyMsg)
-	if s.deps.Setup.DemoMode {
+	if !s.asksForSPIFFEIDs() {
 		if !ok {
 			return nil
 		}
