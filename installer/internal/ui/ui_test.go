@@ -4447,6 +4447,40 @@ func TestIngressStepOnADemoRun(t *testing.T) {
 	}
 }
 
+// A run without atenet-router has no allowlist to ask for: the step names
+// the variable that skips the router, takes no text, empties the allowlist,
+// and warns when an exported ATE_INGRESS_ALLOWED_SPIFFE_IDS is not used.
+func TestIngressStepOnARouterSkip(t *testing.T) {
+	deps := &Deps{Setup: state.NewSetup(), Builder: snapshot.NewBuilder(t.TempDir(), false)}
+	deps.Setup.NoAtenetRouter = true
+	t.Setenv("ATE_INGRESS_ALLOWED_SPIFFE_IDS", "")
+	scr := newIngressScreen(deps)
+	view := flat(scr.View(120))
+	for _, want := range []string{snapshot.NoAtenetRouterEnv + " is set", "no ingress router", "Press [enter] to continue"} {
+		if !strings.Contains(view, want) {
+			t.Errorf("router-skip step lacks %q:\n%s", want, view)
+		}
+	}
+	if strings.Contains(view, "is not used for this run") {
+		t.Errorf("warned about an exported value that is not there:\n%s", view)
+	}
+	if scr.CapturesText() {
+		t.Error("the router-skip step captures text, but has no field")
+	}
+
+	const exported = "spiffe://cluster.local/ns/old/sa/default"
+	t.Setenv("ATE_INGRESS_ALLOWED_SPIFFE_IDS", exported)
+	if view := flat(scr.View(120)); !strings.Contains(view, exported) || !strings.Contains(view, "is not used for this run") {
+		t.Errorf("no warning that the exported value is not used:\n%s", view)
+	}
+	if cmd := scr.Update(key("enter")); cmd == nil {
+		t.Fatal("enter did not advance the router-skip step")
+	}
+	if got := deps.Setup.IngressAllowedSPIFFEIDs; len(got) != 0 {
+		t.Errorf("allowlist = %v, want it empty without the router", got)
+	}
+}
+
 // The advanced track's system node switch is on by default, and anything but
 // yes or no is refused rather than read as one of them.
 func TestSeparateSystemNodesField(t *testing.T) {

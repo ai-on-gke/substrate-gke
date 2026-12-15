@@ -118,6 +118,16 @@ func main() {
 		os.Exit(1)
 	}
 
+	// The gateway skips come from the environment. One that GatewaySkips
+	// refuses stops the run here, before the doctor calls the setup good
+	// and before the wizard has provisioned anything.
+	setup := state.NewSetup()
+	setup.DemoMode = *demo
+	if err := snapshot.GatewaySkips(setup); err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(1)
+	}
+
 	if *doctorMode {
 		fmt.Println("substrate-gke preflight doctor")
 		fmt.Println()
@@ -174,7 +184,7 @@ func main() {
 	}
 
 	deps := &ui.Deps{
-		Setup:   state.NewSetup(),
+		Setup:   setup,
 		Runner:  runner,
 		GCP:     &gcp.Client{DryRun: *dryRun},
 		Builder: snapshot.NewBuilder(root, managed),
@@ -185,7 +195,6 @@ func main() {
 	deps.Builder.SetupGCP = setupGCPDir
 	deps.Builder.GKEOverlay = overlayDir
 	deps.Builder.Self = exe
-	deps.Setup.DemoMode = *demo
 	if dir, err := snapshot.DefaultUpgradeDir(); err == nil {
 		deps.UpgradeDir = dir
 	} else {

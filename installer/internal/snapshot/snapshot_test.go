@@ -261,6 +261,24 @@ func TestTeardownRemovesTheInstallersKubeconfig(t *testing.T) {
 	}
 }
 
+// ate-setup checks the settings of every command, and refuses a gateway skip
+// beside an allowlist. A delete reads neither, so it must not inherit a skip
+// that the caller exports.
+func TestDeleteDoesNotInheritAGatewaySkip(t *testing.T) {
+	st := testSetup(t)
+	b := NewBuilder(fakeCheckout(t), false)
+	del := b.DeleteAteSystem(st.ProjectID, st.ClusterName, st.Zone)
+	for name, cmd := range map[string]string{
+		"teardown":          b.TeardownCommand(st, ""),
+		"explicit teardown": b.TeardownCommand(st, "/tmp/substrate"),
+		"delete":            del.Argv[len(del.Argv)-1],
+	} {
+		if want := NoAtenetRouterEnv + "=false " + NoAtenetEgressEnv + "=false KUBECTL_CONTEXT="; !strings.Contains(cmd, want) {
+			t.Errorf("%s command lacks %q:\n%s", name, want, cmd)
+		}
+	}
+}
+
 func TestDeleteAteSystemNamesTheCluster(t *testing.T) {
 	spec := NewBuilder("/tmp/substrate-pin", true).DeleteAteSystem("acme", "prod cluster", "us-west1-c")
 	script := spec.Argv[len(spec.Argv)-1]
@@ -1454,6 +1472,25 @@ func TestDeployAteSystemCredentialProvider(t *testing.T) {
 			t.Errorf("deploy env overrides the caller's ATE_CREDENTIAL_PROVIDER with %q", e)
 		}
 	}
+
+	// Only atenet-egress calls a provider, and ate-setup refuses one beside
+	// the skip, so a run without atenet-egress selects none. The caller's
+	// own value still stands.
+	skip := prebuiltSetup(t)
+	skip.NoAtenetEgress = true
+	t.Setenv("ATE_CREDENTIAL_PROVIDER", "")
+	env = b.DeployAteSystem(skip).Env
+	if want := `ATE_CREDENTIAL_PROVIDER={"enabled":false}`; !slices.Contains(env, want) {
+		t.Errorf("deploy env without atenet-egress missing %q: %v", want, env)
+	}
+	// GatewaySkips lets no other exported provider reach a deploy without
+	// atenet-egress.
+	t.Setenv("ATE_CREDENTIAL_PROVIDER", `{"enabled": false}`)
+	for _, e := range b.DeployAteSystem(skip).Env {
+		if strings.HasPrefix(e, "ATE_CREDENTIAL_PROVIDER=") {
+			t.Errorf("deploy env without atenet-egress overrides the caller's ATE_CREDENTIAL_PROVIDER with %q", e)
+		}
+	}
 }
 
 // A registry refuses a tag outside the image tag grammar. Catching it at the
@@ -2272,6 +2309,144 @@ func TestDeployNamesTheEnvoyDataplane(t *testing.T) {
 	b := NewBuilder(filepath.Join(t.TempDir(), "substrate-x"), true)
 	if env := b.DeployAteSystem(st).Env; !slices.Contains(env, "ATE_ATENET_DATAPLANE=envoy") {
 		t.Errorf("deploy env lacks ATE_ATENET_DATAPLANE=envoy: %v", env)
+	}
+}
+
+// Every control-plane deploy names both gateway skips as the run holds them,
+// whatever the caller exported.
+func TestDeployCarriesTheGatewaySkips(t *testing.T) {
+	t.Setenv(NoAtenetRouterEnv, "1")
+	t.Setenv(NoAtenetEgressEnv, "")
+	b := NewBuilder(fakeCheckout(t), false)
+	for _, tc := range []struct {
+		name           string
+		router, egress bool
+	}{
+		{"neither", false, false},
+		{"router", true, false},
+		{"egress", false, true},
+		{"both", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := testSetup(t)
+			st.NoAtenetRouter, st.NoAtenetEgress = tc.router, tc.egress
+			for _, spec := range []execx.Spec{b.DeployAteSystem(st), b.InstallMicroVMDeps(st)} {
+				for _, want := range []string{
+					NoAtenetRouterEnv + "=" + strconv.FormatBool(tc.router),
+					NoAtenetEgressEnv + "=" + strconv.FormatBool(tc.egress),
+				} {
+					// Only once: of two entries for one variable, the later wins.
+					name, _, _ := strings.Cut(want, "=")
+					got := slices.DeleteFunc(slices.Clone(spec.Env), func(kv string) bool { return !strings.HasPrefix(kv, name+"=") })
+					if !slices.Equal(got, []string{want}) {
+						t.Errorf("%s: env has %q, want only %q", spec.Label, got, want)
+					}
+				}
+			}
+		})
+	}
+}
+
+// The gateway skips are read into the setup the way ate-setup reads a bool
+// setting. A skip the run cannot honour is refused: a demo without the
+// router.
+func TestGatewaySkips(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// router and egress are the exported values.
+		router, egress         string
+		demo                   bool
+		wantRouter, wantEgress bool
+		wantErr                string
+	}{
+		{name: "unset"},
+		{name: "true and 1", router: "true", egress: "1", wantRouter: true, wantEgress: true},
+		{name: "false and 0", router: "false", egress: "0"},
+		{name: "a word", router: "yes", wantErr: NoAtenetRouterEnv + ` must be true or false, got "yes"`},
+		{name: "upper case", egress: "TRUE", wantErr: NoAtenetEgressEnv + ` must be true or false, got "TRUE"`},
+		{name: "demo without the router", router: "true", demo: true, wantErr: "--demo needs atenet-router"},
+		{name: "demo without egress", egress: "true", demo: true, wantEgress: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(NoAtenetRouterEnv, tc.router)
+			t.Setenv(NoAtenetEgressEnv, tc.egress)
+			st := state.NewSetup()
+			st.DemoMode = tc.demo
+			err := GatewaySkips(st)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("GatewaySkips = %v, want an error with %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil || st.NoAtenetRouter != tc.wantRouter || st.NoAtenetEgress != tc.wantEgress {
+				t.Errorf("GatewaySkips = %v, and the setup skips router %v, egress %v; want nil, %v, %v", err, st.NoAtenetRouter, st.NoAtenetEgress, tc.wantRouter, tc.wantEgress)
+			}
+		})
+	}
+}
+
+// A tree whose ate-setup does not name a gateway skip ignores the variable
+// and installs the gateway. The bootstrap and the deploy check the tree on
+// disk first, for each skip the run sets.
+func TestTreeKnowsTheGatewaySkips(t *testing.T) {
+	const (
+		setting = "cmd/ate-setup/internal/config/setting.go"
+		router  = `Env: "` + NoAtenetRouterEnv + `",` + "\n"
+		egress  = `Env: "` + NoAtenetEgressEnv + `",` + "\n"
+	)
+	// tree is a Substrate checkout that holds files.
+	tree := func(files map[string]string) string {
+		t.Helper()
+		root := fakeCheckout(t)
+		for path, content := range files {
+			full := filepath.Join(root, path)
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return root
+	}
+	knowsBoth := tree(map[string]string{setting: router + egress})
+	knowsRouter := tree(map[string]string{setting: router})
+	noATESetup := tree(nil)
+
+	for _, tc := range []struct {
+		name string
+		root string
+		// router and egress are the skips of the run.
+		router, egress bool
+		wantErr        string
+	}{
+		{name: "no skip", root: noATESetup},
+		{name: "knows both", root: knowsBoth, router: true, egress: true},
+		{name: "knows the one that is set", root: knowsRouter, router: true},
+		{name: "knows one of two", root: knowsRouter, router: true, egress: true, wantErr: "predates ate-setup's " + NoAtenetEgressEnv},
+		{name: "no ate-setup", root: noATESetup, egress: true, wantErr: "predates ate-setup's " + NoAtenetEgressEnv},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := testSetup(t)
+			st.NoAtenetRouter, st.NoAtenetEgress = tc.router, tc.egress
+			check := treeKnowsSkips(st)
+			b := NewBuilder(tc.root, false)
+			for _, spec := range []execx.Spec{b.Bootstrap(st), b.DeployAteSystem(st)} {
+				if script := spec.Argv[len(spec.Argv)-1]; !strings.Contains(script, "cd "+ShellQuote(tc.root)+"\n"+check) {
+					t.Errorf("%s does not check the tree before it runs:\n%s", spec.Label, script)
+				}
+			}
+			cmd := exec.Command("bash", "-c", "set -euo pipefail\n"+check)
+			cmd.Dir = tc.root
+			out, err := cmd.CombinedOutput()
+			if tc.wantErr == "" && err != nil {
+				t.Errorf("the check failed: %v\n%s", err, out)
+			}
+			if tc.wantErr != "" && (err == nil || !strings.Contains(string(out), tc.wantErr)) {
+				t.Errorf("the check = %v, %q; want an error with %q", err, out, tc.wantErr)
+			}
+		})
 	}
 }
 
