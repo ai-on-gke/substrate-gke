@@ -101,7 +101,7 @@ func TestInstallerRefusesAGatewaySkipItCannotHonour(t *testing.T) {
 			// An empty PATH: no row gets as far as a tool, and a doctor that
 			// did start would find none.
 			cmd.Env = append(os.Environ(), mainArgsEnv+"="+tc.args, "PATH="+t.TempDir(),
-				snapshot.NoAtenetRouterEnv+"="+tc.router, snapshot.NoAtenetEgressEnv+"="+tc.egress)
+				snapshot.NoAtenetRouterEnv+"="+tc.router, snapshot.NoAtenetEgressEnv+"="+tc.egress, "ATE_CREDENTIAL_PROVIDER=")
 			var stdout, stderr strings.Builder
 			cmd.Stdout, cmd.Stderr = &stdout, &stderr
 			err := cmd.Run()

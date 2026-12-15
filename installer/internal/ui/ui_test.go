@@ -4522,7 +4522,7 @@ func TestIngressStepOnADemoRun(t *testing.T) {
 }
 
 // A run without atenet-router has no allowlist to ask for: the step names
-// the variable that skips the router, takes no text, empties the allowlist,
+// the variable that skips the router, takes no text, leaves the allowlist empty,
 // and warns when an exported ATE_INGRESS_ALLOWED_SPIFFE_IDS is not used.
 func TestIngressStepOnARouterSkip(t *testing.T) {
 	deps := &Deps{Setup: state.NewSetup(), Builder: snapshot.NewBuilder(t.TempDir(), false)}

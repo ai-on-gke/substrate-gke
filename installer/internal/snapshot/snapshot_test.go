@@ -2345,6 +2345,7 @@ func TestDeployNamesTheEnvoyDataplane(t *testing.T) {
 func TestDeployCarriesTheGatewaySkips(t *testing.T) {
 	t.Setenv(NoAtenetRouterEnv, "1")
 	t.Setenv(NoAtenetEgressEnv, "")
+	t.Setenv("ATE_INGRESS_ALLOWED_SPIFFE_IDS", "spiffe://cluster.local/ns/old/sa/default")
 	b := NewBuilder(fakeCheckout(t), false)
 	for _, tc := range []struct {
 		name           string
@@ -2362,6 +2363,8 @@ func TestDeployCarriesTheGatewaySkips(t *testing.T) {
 				for _, want := range []string{
 					NoAtenetRouterEnv + "=" + strconv.FormatBool(tc.router),
 					NoAtenetEgressEnv + "=" + strconv.FormatBool(tc.egress),
+					// Sent empty, so an exported allowlist does not reach ate-setup.
+					"ATE_INGRESS_ALLOWED_SPIFFE_IDS=",
 				} {
 					// Only once: of two entries for one variable, the later wins.
 					name, _, _ := strings.Cut(want, "=")
@@ -2377,12 +2380,13 @@ func TestDeployCarriesTheGatewaySkips(t *testing.T) {
 
 // The gateway skips are read into the setup the way ate-setup reads a bool
 // setting. A skip the run cannot honour is refused: a demo without the
-// router.
+// router, and an egress skip beside an exported provider.
 func TestGatewaySkips(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		// router and egress are the exported values.
 		router, egress         string
+		provider               string // the exported ATE_CREDENTIAL_PROVIDER
 		demo                   bool
 		wantRouter, wantEgress bool
 		wantErr                string
@@ -2394,10 +2398,14 @@ func TestGatewaySkips(t *testing.T) {
 		{name: "upper case", egress: "TRUE", wantErr: NoAtenetEgressEnv + ` must be true or false, got "TRUE"`},
 		{name: "demo without the router", router: "true", demo: true, wantErr: "--demo needs atenet-router"},
 		{name: "demo without egress", egress: "true", demo: true, wantEgress: true},
+		{name: "egress skip with a provider", egress: "true", provider: `{"name":"k8s.io"}`, wantErr: "ate-setup refuses the exported ATE_CREDENTIAL_PROVIDER"},
+		{name: "egress skip with no provider selected", egress: "true", provider: `{"enabled": false}`, wantEgress: true},
+		{name: "router skip with a provider", router: "true", provider: `{"name":"k8s.io"}`, wantRouter: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv(NoAtenetRouterEnv, tc.router)
 			t.Setenv(NoAtenetEgressEnv, tc.egress)
+			t.Setenv("ATE_CREDENTIAL_PROVIDER", tc.provider)
 			st := state.NewSetup()
 			st.DemoMode = tc.demo
 			err := GatewaySkips(st)

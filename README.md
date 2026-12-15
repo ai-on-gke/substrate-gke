@@ -310,7 +310,7 @@ setup check (step 1) fails if `ATE_ATENET_DATAPLANE` is set to anything other th
 
 ## Installing without a built-in gateway
 
-From Substrate v1.1.0-rc.1, `ate-setup` can leave `atenet-router` or `atenet-egress` out
+From Substrate v1.1.0, `ate-setup` can leave `atenet-router` or `atenet-egress` out
 of an install, for a cluster that runs a gateway of its own in that place. Export the
 variable before you start the installer. The installer passes both variables to every
 control-plane deploy.
@@ -325,8 +325,8 @@ installer stops before the wizard on any other value, and on `make run-demo` wit
 skip: a demo run sets the router's allowlist for the demo's pods.
 
 `ate-setup` refuses an exported setting that only `atenet-egress` uses beside an egress
-skip, such as an `ATE_CREDENTIAL_PROVIDER` that selects a provider. Step 7 then stops with
-its message.
+skip. For an `ATE_CREDENTIAL_PROVIDER` that selects a provider, the installer stops before
+the wizard. For the other settings, step 7 stops with the message of `ate-setup`.
 
 Steps 5 and 7 stop on a Substrate tree whose `ate-setup` does not name a skip that is set.
 That tree ignores the variable and installs the gateway. The check runs before step 5
@@ -351,7 +351,7 @@ is for an install with both built-in gateways.
 
 Without `atenet-egress`, actors have no egress until a gateway of your own is in place.
 Upstream's [`ate-setup` commands](https://github.com/agent-substrate/substrate/blob/v1.1.0/cmd/ate-setup/commands.md)
-list the settings for one. From Substrate v1.1.0-rc.1, each WorkerPool's NetworkPolicy
+list the settings for one. From Substrate v1.1.0, each WorkerPool's NetworkPolicy
 lets workers reach only `atenet-egress` and DNS
 ([agent-substrate/substrate#4364](https://github.com/agent-substrate/substrate/pull/4364)),
 so your gateway also needs a NetworkPolicy for the `ate.dev/worker-pool` pods.

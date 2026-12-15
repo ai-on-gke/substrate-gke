@@ -22,6 +22,7 @@
 package snapshot
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -673,6 +674,8 @@ func envBool(name string) (bool, error) {
 // into st. It refuses a router skip on a demo run: a demo run sets the
 // router's allowlist to DemoClientSPIFFEIDs. treeKnowsSkips covers a
 // Substrate tree that does not know a skip.
+// GatewaySkips also refuses an egress skip beside an exported provider:
+// ate-setup refuses that pair only in step 7, after step 5 has provisioned.
 func GatewaySkips(st *state.Setup) error {
 	router, err := envBool(NoAtenetRouterEnv)
 	if err != nil {
@@ -687,8 +690,21 @@ func GatewaySkips(st *state.Setup) error {
 			"--demo needs atenet-router, which %s leaves out: a demo run sets the router's allowlist for the counter demos' pods; unset the variable, or run without --demo",
 			NoAtenetRouterEnv)
 	}
+	if egress && selectsCredentialProvider(os.Getenv("ATE_CREDENTIAL_PROVIDER")) {
+		return fmt.Errorf(
+			"ate-setup refuses the exported ATE_CREDENTIAL_PROVIDER beside %s: only atenet-egress calls a provider; unset ATE_CREDENTIAL_PROVIDER, or run with atenet-egress",
+			NoAtenetEgressEnv)
+	}
 	st.NoAtenetRouter, st.NoAtenetEgress = router, egress
 	return nil
+}
+
+// selectsCredentialProvider reports whether v, a value of
+// ATE_CREDENTIAL_PROVIDER, selects a provider for ate-setup. An unset value
+// and {"enabled":false} select none.
+func selectsCredentialProvider(v string) bool {
+	var p struct{ Enabled *bool }
+	return v != "" && (json.Unmarshal([]byte(v), &p) != nil || p.Enabled == nil || *p.Enabled)
 }
 
 // treeKnowsSkips is a shell check, for a command that runs in the Substrate
