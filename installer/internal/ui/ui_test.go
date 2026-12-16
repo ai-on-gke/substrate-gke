@@ -36,6 +36,7 @@ import (
 	"github.com/ai-on-gke/substrate-gke/installer/internal/gcp"
 	"github.com/ai-on-gke/substrate-gke/installer/internal/snapshot"
 	"github.com/ai-on-gke/substrate-gke/installer/internal/state"
+	"github.com/ai-on-gke/substrate-gke/installer/internal/steps"
 )
 
 // pump runs the model synchronously: it feeds msg, executes every returned
@@ -4548,6 +4549,165 @@ func TestFilestoreSkippedAfterAFailureIsReportedAsFailed(t *testing.T) {
 	}
 }
 
+// On the v1.1 pin (where CSIDriverConfig was removed), the Filestore screen
+// defaults to Skip with a warning, and a pre-check stop that emits
+// FilestoreNothingChangedLine is recorded as a clean skip rather than a
+// partial-apply failure.
+func TestFilestoreScreenDefaultsToSkipOnV11AndCleanPreCheckStop(t *testing.T) {
+	t.Setenv("ATE_PREVIEW", "")
+	deps := &Deps{
+		Setup:   state.NewSetup(),
+		Runner:  execx.DryRun{Delay: time.Millisecond},
+		GCP:     &gcp.Client{DryRun: true},
+		Builder: snapshot.NewBuilder(t.TempDir(), true),
+	}
+	deps.Setup.ProjectID, deps.Setup.ClusterName = "acme", "prod"
+	deps.Setup.ImageRepo, deps.Setup.ImageTag = snapshot.ReleaseRepo, snapshot.ReleaseVersion
+
+	scr := newFilestoreScreen(deps)
+	if scr.cursor != 1 {
+		t.Fatalf("cursor on v1.1 without ATE_PREVIEW = %d, want 1 (Skip)", scr.cursor)
+	}
+	if view := scr.View(100); !strings.Contains(view, "ATE_PREVIEW=ExternalVolumes") || !strings.Contains(view, "This will disable the managed Filestore CSI driver if enabled.") {
+		t.Errorf("Filestore view on v1.1 without ATE_PREVIEW missing ExternalVolumes warning or managed-driver note:\n%s", view)
+	}
+
+	// With ATE_PREVIEW=ExternalVolumes, cursor defaults to Install (0) with no preview warning.
+	t.Run("ExternalVolumes enabled defaults to Install", func(t *testing.T) {
+		t.Setenv("ATE_PREVIEW", "ExternalVolumes")
+		scrEnabled := newFilestoreScreen(deps)
+		if scrEnabled.cursor != 0 {
+			t.Fatalf("cursor on v1.1 with ATE_PREVIEW=ExternalVolumes = %d, want 0 (Install)", scrEnabled.cursor)
+		}
+		if view := scrEnabled.View(100); strings.Contains(view, "ATE_PREVIEW=ExternalVolumes") {
+			t.Errorf("Filestore view with ATE_PREVIEW=ExternalVolumes should not show preview warning:\n%s", view)
+		}
+	})
+
+	// Simulate choosing [1] Install and hitting a clean pre-check stop.
+	scr.Update(key("1"))
+	scr.Update(key("enter"))
+	scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: snapshot.FilestoreNothingChangedLine, Stderr: true}})
+	scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Done: true, Err: errors.New("exit status 1")}})
+	if scr.Update(key("s")) == nil {
+		t.Fatal("[s] after pre-check stop should move on")
+	}
+	if deps.Setup.FilestoreCSIFailed || deps.Setup.FilestoreCSIDeployed {
+		t.Errorf("skip after clean pre-check stop: failed=%v deployed=%v, want both false", deps.Setup.FilestoreCSIFailed, deps.Setup.FilestoreCSIDeployed)
+	}
+
+	// On an existing cluster with the managed addon on, both the ExternalVolumes
+	// warning and the managed-addon warning / skip label must be shown.
+	deps.Setup.ClusterIsNew = false
+	deps.Setup.ClusterFilestoreAddon = true
+	scrAddon := newFilestoreScreen(deps)
+	viewAddon := scrAddon.View(100)
+	for _, want := range []string{"ExternalVolumes", "managed Filestore CSI driver is on", "keep GKE's managed Filestore CSI driver"} {
+		if !strings.Contains(viewAddon, want) {
+			t.Errorf("Filestore view on v1.1 + managed addon missing %q:\n%s", want, viewAddon)
+		}
+	}
+
+	// Sticky side-effect tracking: if run 1 fails past the pre-check and a
+	// retry hits a clean pre-check stop, skipping must still record
+	// FilestoreCSIFailed so cleanup mentions the Filestore service account.
+	scrSticky := newFilestoreScreen(deps)
+	scrSticky.Update(key("1"))
+	scrSticky.Update(key("enter"))
+	scrSticky.Update(execEvMsg{owner: scrSticky.comp, ev: execx.Event{Done: true, Err: errors.New("deploy.sh failed")}})
+	scrSticky.Update(key("r"))
+	scrSticky.Update(execEvMsg{owner: scrSticky.comp, ev: execx.Event{Line: snapshot.FilestoreNothingChangedLine, Stderr: true}})
+	scrSticky.Update(execEvMsg{owner: scrSticky.comp, ev: execx.Event{Done: true, Err: errors.New("transient kubectl error")}})
+	if scrSticky.Update(key("s")) == nil {
+		t.Fatal("[s] after retry pre-check stop should move on")
+	}
+	if !deps.Setup.FilestoreCSIFailed {
+		t.Fatal("skip after earlier mid-deploy failure + retry pre-check stop lost FilestoreCSIFailed")
+	}
+
+	// Re-entering after an earlier successful deploy: choosing Install resets
+	// FilestoreCSIDeployed, so hitting a pre-check stop and skipping must still
+	// record FilestoreCSIFailed rather than dropping the Filestore SA from cleanup.
+	deps.Setup.FilestoreCSIDeployed = true
+	deps.Setup.FilestoreCSIFailed = false
+	scrRedeploy := newFilestoreScreen(deps)
+	scrRedeploy.Update(key("1"))
+	scrRedeploy.Update(key("enter"))
+	scrRedeploy.Update(execEvMsg{owner: scrRedeploy.comp, ev: execx.Event{Line: snapshot.FilestoreNothingChangedLine, Stderr: true}})
+	scrRedeploy.Update(execEvMsg{owner: scrRedeploy.comp, ev: execx.Event{Done: true, Err: errors.New("transient kubectl error")}})
+	if scrRedeploy.Skip() == nil {
+		t.Fatal("Skip() after failed rerun should advance")
+	}
+	if !deps.Setup.FilestoreCSIFailed {
+		t.Fatal("skip after prior successful deploy + rerun pre-check stop lost FilestoreCSIFailed")
+	}
+
+	// /skip (via Skip()) must not skip while the deploy command is still running.
+	// Leaving via /back (Stop()) during the read-only phase (before pre-check
+	// passes) must NOT mark FilestoreCSIFailed; leaving once past pre-check
+	// (or after a failure past pre-check without pressing s) MUST mark it.
+	deps.Setup.FilestoreCSIDeployed = false
+	deps.Setup.FilestoreCSIFailed = false
+	scrReadOnly := newFilestoreScreen(deps)
+	scrReadOnly.Update(key("1"))
+	scrReadOnly.Update(key("enter"))
+	scrReadOnly.Update(execEvMsg{owner: scrReadOnly.comp, ev: execx.Event{Line: "Fetching Filestore CSI driver overlay (b6aaee9)..."}})
+	if scrReadOnly.Skip() != nil {
+		t.Fatal("Skip() must not advance while Filestore deploy is running")
+	}
+	scrReadOnly.Stop()
+	if deps.Setup.FilestoreCSIFailed {
+		t.Fatal("Stop() during read-only fetch/pre-check should not mark FilestoreCSIFailed")
+	}
+
+	scrRunning := newFilestoreScreen(deps)
+	scrRunning.Update(key("1"))
+	scrRunning.Update(key("enter"))
+	scrRunning.Update(execEvMsg{owner: scrRunning.comp, ev: execx.Event{Line: snapshot.FilestoreAddonOffLine}})
+	scrRunning.Stop()
+	if !deps.Setup.FilestoreCSIFailed {
+		t.Fatal("Stop() while Filestore deploy is running past pre-check should mark FilestoreCSIFailed")
+	}
+
+	deps.Setup.FilestoreCSIDeployed = false
+	deps.Setup.FilestoreCSIFailed = false
+	scrFailedLeave := newFilestoreScreen(deps)
+	scrFailedLeave.Update(key("1"))
+	scrFailedLeave.Update(key("enter"))
+	scrFailedLeave.Update(execEvMsg{owner: scrFailedLeave.comp, ev: execx.Event{Done: true, Err: errors.New("deploy.sh failed")}})
+	scrFailedLeave.Stop()
+	if !deps.Setup.FilestoreCSIFailed {
+		t.Fatal("Stop() after mid-deploy failure without pressing s should mark FilestoreCSIFailed")
+	}
+
+	// Upgrade plan screen blocks non-release prebuilt tags on a v1.1+ tree and
+	// warns v1.0.x -> v1.1+ upgrades about migrating to CsiDriver + ExternalVolumeClass.
+	upDeps := &Deps{
+		Setup:      state.NewSetup(),
+		Runner:     execx.DryRun{Delay: time.Millisecond},
+		GCP:        &gcp.Client{DryRun: true},
+		Builder:    snapshot.NewBuilder(t.TempDir(), true),
+		UpgradeDir: t.TempDir(),
+	}
+	upDeps.Setup.ProjectID, upDeps.Setup.ClusterName, upDeps.Setup.Zone = "acme", "prod", "us-west1-c"
+	upDeps.Setup.InstalledVersion = "v1.0.0"
+	upDeps.Setup.InstalledCommit = strings.Repeat("a", 40)
+	upDeps.Setup.ImageRepo, upDeps.Setup.ImageTag = snapshot.ReleaseRepo, "latest"
+	blockedPlan := newUpgradePlanScreen(upDeps)
+	if blockedPlan.blocked == "" {
+		t.Fatal("expected prebuilt v1.1+ tree with tag \"latest\" to be blocked on upgrade plan screen")
+	}
+	upDeps.Setup.ImageTag = snapshot.ReleaseVersion
+	okPlan := newUpgradePlanScreen(upDeps)
+	if okPlan.blocked != "" {
+		t.Fatalf("unexpected block for v1.0.0 -> %s: %s", snapshot.ReleaseVersion, okPlan.blocked)
+	}
+	okPlan.Update(execEvMsg{owner: okPlan.fetch, ev: execx.Event{Done: true}})
+	if view := okPlan.View(120); !strings.Contains(view, "ExternalVolumeClass") || !strings.Contains(view, "ExternalVolumes") {
+		t.Errorf("upgrade plan view for v1.0.0 -> v1.1+ missing Filestore upgrade guidance:\n%s", view)
+	}
+}
+
 // The upgrade hand-over outgrew one panel line once it exported the
 // kubeconfig. Wider than the panel it breaks at its && joins, every line but
 // the last ending in the && that continues it, so the lines paste as the one
@@ -4575,4 +4735,309 @@ func TestHandOverLinesBreakAtTheJoins(t *testing.T) {
 			t.Errorf("width %d: the lines do not paste back to the command:\n%s", width, joined)
 		}
 	}
+}
+
+// Bootstrap logs whether it created the Artifact Registry repository or found
+// it already there. The provision screen records that on Setup and rewords the
+// checklist row when the repository already existed (#166). Retrying after
+// Step 2 created the repository keeps it recorded as created, while switching
+// to a different repository that already existed does not inherit that state.
+func TestProvisionTracksArtifactRepositoryCreation(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		line        string
+		wantCreated bool
+		wantLabel   string
+	}{
+		{
+			name:        "created",
+			line:        "INFO " + snapshot.ArtifactRepositoryCreatedLine + " repository=projects/acme/locations/us-west1/repositories/ate-images",
+			wantCreated: true,
+			wantLabel:   steps.ArtifactRepositoryCreateLabel,
+		},
+		{
+			name:        "already existed",
+			line:        "INFO " + snapshot.ArtifactRepositoryExistingLine + " repository=projects/acme/locations/us-west1/repositories/ate-images",
+			wantCreated: false,
+			wantLabel:   steps.ArtifactRepositoryExistingLabel,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := state.NewSetup()
+			st.ProjectID = "acme"
+			st.NewCluster(st.ClusterName)
+			deps := &Deps{
+				Setup:   st,
+				Runner:  execx.DryRun{Delay: time.Millisecond},
+				Builder: snapshot.NewBuilder(t.TempDir(), true),
+				DryRun:  true,
+			}
+			scr := newProvisionScreen(deps)
+			scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "Step 2/10: Creating Artifact Registry repository..."}})
+			scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: tc.line}})
+			if st.CreatedCurrentArtifactRepository() != tc.wantCreated {
+				t.Errorf("CreatedCurrentArtifactRepository() = %v, want %v", st.CreatedCurrentArtifactRepository(), tc.wantCreated)
+			}
+			view := scr.View(120)
+			if !strings.Contains(view, tc.wantLabel) {
+				t.Errorf("provision view missing %q:\n%s", tc.wantLabel, view)
+			}
+		})
+	}
+
+	t.Run("retry keeps created repo; switching target does not inherit it", func(t *testing.T) {
+		st := state.NewSetup()
+		st.ProjectID = "acme"
+		st.NewCluster(st.ClusterName)
+		deps := &Deps{
+			Setup:   st,
+			Runner:  execx.DryRun{Delay: time.Millisecond},
+			Builder: snapshot.NewBuilder(t.TempDir(), true),
+			DryRun:  true,
+		}
+		scr := newProvisionScreen(deps)
+		// Attempt 1 confirms repository creation, then fails a later step.
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "Step 2/10: Creating Artifact Registry repository..."}})
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "INFO " + snapshot.ArtifactRepositoryCreateAttemptLine}})
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "INFO " + snapshot.ArtifactRepositoryCreateAcceptedLine}})
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "INFO " + snapshot.ArtifactRepositoryCreatedLine}})
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Done: true, Err: errors.New("cluster failed")}})
+		// Retry sees "already exists" on attempt 2, but remembers attempt 1 created it.
+		scr.Update(key("r"))
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "Step 2/10: Creating Artifact Registry repository..."}})
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "INFO " + snapshot.ArtifactRepositoryExistingLine}})
+		if !st.CreatedCurrentArtifactRepository() {
+			t.Fatal("retry lost CreatedCurrentArtifactRepository() after attempt 1 confirmed creation")
+		}
+		if view := scr.View(120); !strings.Contains(view, steps.ArtifactRepositoryCreateLabel) {
+			t.Errorf("retry changed checklist label away from create:\n%s", view)
+		}
+
+		// Backing out and targeting a different pre-existing repository must
+		// not inherit the first repository's created status.
+		st.ArtifactRegistryRepository = "shared-images"
+		scr2 := newProvisionScreen(deps)
+		scr2.Update(execEvMsg{owner: scr2.comp, ev: execx.Event{Line: "Step 2/10: Creating Artifact Registry repository..."}})
+		scr2.Update(execEvMsg{owner: scr2.comp, ev: execx.Event{Line: "INFO " + snapshot.ArtifactRepositoryExistingLine}})
+		if st.CreatedCurrentArtifactRepository() {
+			t.Fatal("different pre-existing repository inherited created status")
+		}
+		if !st.SawExistingArtifactRepository() {
+			t.Fatal("expected SawExistingArtifactRepository() for different pre-existing repository")
+		}
+		if view := scr2.View(120); !strings.Contains(view, steps.ArtifactRepositoryExistingLabel) {
+			t.Errorf("view for different pre-existing repo missing %q:\n%s", steps.ArtifactRepositoryExistingLabel, view)
+		}
+	})
+
+	t.Run("accepted create with interrupted poll downgrades to unconfirmed on retry", func(t *testing.T) {
+		st := state.NewSetup()
+		st.ProjectID = "acme"
+		st.NewCluster(st.ClusterName)
+		deps := &Deps{
+			Setup:   st,
+			Runner:  execx.DryRun{Delay: time.Millisecond},
+			Builder: snapshot.NewBuilder(t.TempDir(), true),
+			DryRun:  true,
+		}
+		scr := newProvisionScreen(deps)
+		// Attempt 1 accepts Create, then polling fails before Created is logged.
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "Step 2/10: Creating Artifact Registry repository..."}})
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "INFO " + snapshot.ArtifactRepositoryCreateAttemptLine}})
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "INFO " + snapshot.ArtifactRepositoryCreateAcceptedLine}})
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Done: true, Err: errors.New("poll failed")}})
+		// Retry sees "already exists": since LRO completion was never observed,
+		// do not claim created (--delete-repository) or pre-existing.
+		scr.Update(key("r"))
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "Step 2/10: Creating Artifact Registry repository..."}})
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "INFO " + snapshot.ArtifactRepositoryExistingLine}})
+		if st.CreatedCurrentArtifactRepository() {
+			t.Fatal("unconfirmed accepted LRO should not mark CreatedCurrentArtifactRepository()")
+		}
+		if st.SawExistingArtifactRepository() {
+			t.Fatal("unconfirmed accepted LRO should not claim repository was pre-existing")
+		}
+		st.ArtifactRegistryRepository = "other-repo"
+		if got := st.OtherCreatedArtifactRepositories(); len(got) != 0 {
+			t.Fatalf("OtherCreatedArtifactRepositories() = %v, want empty for unconfirmed accepted LRO", got)
+		}
+	})
+
+	t.Run("first-attempt 409 conflict still records pre-existing repository", func(t *testing.T) {
+		st := state.NewSetup()
+		st.ProjectID = "acme"
+		st.NewCluster(st.ClusterName)
+		deps := &Deps{
+			Setup:   st,
+			Runner:  execx.DryRun{Delay: time.Millisecond},
+			Builder: snapshot.NewBuilder(t.TempDir(), true),
+			DryRun:  true,
+		}
+		scr := newProvisionScreen(deps)
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "Step 2/10: Creating Artifact Registry repository..."}})
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "INFO " + snapshot.ArtifactRepositoryCreateAttemptLine}})
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "INFO " + snapshot.ArtifactRepositoryExistingLine}})
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Done: true}})
+		if st.CreatedCurrentArtifactRepository() {
+			t.Fatal("first-attempt 409 should not mark CreatedCurrentArtifactRepository()")
+		}
+		if !st.SawExistingArtifactRepository() {
+			t.Fatal("first-attempt 409 should record SawExistingArtifactRepository()")
+		}
+	})
+
+	t.Run("leaving provision screen mid-run marks target unconfirmed on return", func(t *testing.T) {
+		st := state.NewSetup()
+		st.ProjectID = "acme"
+		st.NewCluster(st.ClusterName)
+		deps := &Deps{
+			Setup:   st,
+			Runner:  execx.DryRun{Delay: time.Second},
+			Builder: snapshot.NewBuilder(t.TempDir(), true),
+			DryRun:  true,
+		}
+		// Backing out during substrate fetch (before any bootstrap Step line)
+		// must not mark the target unconfirmed.
+		scrFetch := newProvisionScreen(deps)
+		scrFetch.Init()
+		scrFetch.Update(execEvMsg{owner: scrFetch.comp, ev: execx.Event{Line: "Fetching Substrate..."}})
+		scrFetch.Stop()
+		scrAfterFetch := newProvisionScreen(deps)
+		scrAfterFetch.Update(execEvMsg{owner: scrAfterFetch.comp, ev: execx.Event{Line: "Step 2/10: Creating Artifact Registry repository..."}})
+		scrAfterFetch.Update(execEvMsg{owner: scrAfterFetch.comp, ev: execx.Event{Line: "INFO " + snapshot.ArtifactRepositoryExistingLine}})
+		if !st.SawExistingArtifactRepository() {
+			t.Fatal("backing out before setup-gcp started should not mark repository unconfirmed")
+		}
+
+		// Backing out once setup-gcp has started (a Step line was seen) marks
+		// the target unconfirmed because the orphaned process may still create
+		// the repository.
+		st2 := state.NewSetup()
+		st2.ProjectID = "acme"
+		st2.NewCluster(st2.ClusterName)
+		deps2 := &Deps{
+			Setup:   st2,
+			Runner:  execx.DryRun{Delay: time.Second},
+			Builder: snapshot.NewBuilder(t.TempDir(), true),
+			DryRun:  true,
+		}
+		scr := newProvisionScreen(deps2)
+		scr.Init()
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "Step 1/10: Enabling required APIs..."}})
+		scr.Stop()
+
+		scr2 := newProvisionScreen(deps2)
+		scr2.Update(execEvMsg{owner: scr2.comp, ev: execx.Event{Line: "Step 2/10: Creating Artifact Registry repository..."}})
+		scr2.Update(execEvMsg{owner: scr2.comp, ev: execx.Event{Line: "INFO " + snapshot.ArtifactRepositoryExistingLine}})
+		if st2.CreatedCurrentArtifactRepository() {
+			t.Fatal("interrupted run should not mark CreatedCurrentArtifactRepository()")
+		}
+		if st2.SawExistingArtifactRepository() {
+			t.Fatal("interrupted run should not claim repository was pre-existing")
+		}
+	})
+
+	t.Run("failed creation LRO clears tentative accepted status", func(t *testing.T) {
+		st := state.NewSetup()
+		st.ProjectID = "acme"
+		st.NewCluster(st.ClusterName)
+		deps := &Deps{
+			Setup:   st,
+			Runner:  execx.DryRun{Delay: time.Millisecond},
+			Builder: snapshot.NewBuilder(t.TempDir(), true),
+			DryRun:  true,
+		}
+		scr := newProvisionScreen(deps)
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "Step 2/10: Creating Artifact Registry repository..."}})
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "INFO " + snapshot.ArtifactRepositoryCreateAttemptLine}})
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "INFO " + snapshot.ArtifactRepositoryCreateAcceptedLine}})
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "INFO " + snapshot.ArtifactRepositoryCreateFailedLine}})
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Done: true, Err: errors.New("operation failed")}})
+		if st.CreatedCurrentArtifactRepository() {
+			t.Fatal("failed creation LRO left CreatedCurrentArtifactRepository() true")
+		}
+		// If the user now creates the repo by hand and retries, it is observed as pre-existing.
+		scr.Update(key("r"))
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "Step 2/10: Creating Artifact Registry repository..."}})
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "INFO " + snapshot.ArtifactRepositoryExistingLine}})
+		if st.CreatedCurrentArtifactRepository() {
+			t.Fatal("hand-created repository after failed LRO should not be marked created by this run")
+		}
+		if !st.SawExistingArtifactRepository() {
+			t.Fatal("expected SawExistingArtifactRepository() after failed LRO + hand creation")
+		}
+		// Switching targets must not report the failed repo in OtherCreatedArtifactRepositories.
+		st.ArtifactRegistryRepository = "other-repo"
+		if got := st.OtherCreatedArtifactRepositories(); len(got) != 0 {
+			t.Fatalf("OtherCreatedArtifactRepositories() = %v, want empty after failed LRO", got)
+		}
+	})
+
+	t.Run("dropped create request before response leaves retry unconfirmed rather than pre-existing", func(t *testing.T) {
+		st := state.NewSetup()
+		st.ProjectID = "acme"
+		st.NewCluster(st.ClusterName)
+		deps := &Deps{
+			Setup:   st,
+			Runner:  execx.DryRun{Delay: time.Millisecond},
+			Builder: snapshot.NewBuilder(t.TempDir(), true),
+			DryRun:  true,
+		}
+		scr := newProvisionScreen(deps)
+		// Attempt 1 sends Create, then disconnects before any response arrives.
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "Step 2/10: Creating Artifact Registry repository..."}})
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "INFO " + snapshot.ArtifactRepositoryCreateAttemptLine}})
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Done: true, Err: errors.New("connection reset")}})
+		// Attempt 2 finds the repo existing on GCP, then fails a later step.
+		scr.Update(key("r"))
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "INFO " + snapshot.ArtifactRepositoryExistingLine}})
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Done: true, Err: errors.New("bucket failed")}})
+		// Attempt 3 also finds it existing: origin must remain unconfirmed, not pre-existing.
+		scr.Update(key("r"))
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "INFO " + snapshot.ArtifactRepositoryExistingLine}})
+		if st.CreatedCurrentArtifactRepository() {
+			t.Fatal("unconfirmed retry should not mark CreatedCurrentArtifactRepository()")
+		}
+		if st.SawExistingArtifactRepository() {
+			t.Fatal("unconfirmed retry should not claim repository was pre-existing")
+		}
+		if view := scr.View(120); strings.Contains(view, steps.ArtifactRepositoryExistingLabel) {
+			t.Errorf("unconfirmed retry should not switch checklist label to existing:\n%s", view)
+		}
+	})
+
+	t.Run("unconfirmed attempt survives later accepted-then-failed LRO", func(t *testing.T) {
+		st := state.NewSetup()
+		st.ProjectID = "acme"
+		st.NewCluster(st.ClusterName)
+		deps := &Deps{
+			Setup:   st,
+			Runner:  execx.DryRun{Delay: time.Millisecond},
+			Builder: snapshot.NewBuilder(t.TempDir(), true),
+			DryRun:  true,
+		}
+		scr := newProvisionScreen(deps)
+		// Attempt 1 drops after Requesting -> Unconfirmed (everUnconfirmed=true).
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "Step 2/10: Creating Artifact Registry repository..."}})
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "INFO " + snapshot.ArtifactRepositoryCreateAttemptLine}})
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Done: true, Err: errors.New("connection reset")}})
+		// Attempt 2 gets Accepted, then its LRO fails with ALREADY_EXISTS.
+		scr.Update(key("r"))
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "INFO " + snapshot.ArtifactRepositoryCreateAttemptLine}})
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "INFO " + snapshot.ArtifactRepositoryCreateAcceptedLine}})
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "INFO " + snapshot.ArtifactRepositoryCreateFailedLine}})
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Done: true, Err: errors.New("operation failed")}})
+		// Attempt 3 sees "already exists": must stay unconfirmed, not pre-existing.
+		scr.Update(key("r"))
+		scr.Update(execEvMsg{owner: scr.comp, ev: execx.Event{Line: "INFO " + snapshot.ArtifactRepositoryExistingLine}})
+		if st.CreatedCurrentArtifactRepository() {
+			t.Fatal("unconfirmed attempt should not mark CreatedCurrentArtifactRepository()")
+		}
+		if st.SawExistingArtifactRepository() {
+			t.Fatal("failed LRO after earlier unconfirmed attempt must not claim repository was pre-existing")
+		}
+		if view := scr.View(120); strings.Contains(view, steps.ArtifactRepositoryExistingLabel) {
+			t.Errorf("unconfirmed retry should not switch checklist label to existing:\n%s", view)
+		}
+	})
 }

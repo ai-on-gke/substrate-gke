@@ -165,11 +165,11 @@ func TestVerifyCommitRunsOutsideAGitRepository(t *testing.T) {
 	// Not a repository, and not inside one.
 	t.Chdir(t.TempDir())
 
-	if _, err := verifyCommit(context.Background(), remote, sha, false); err != nil {
+	if _, _, err := verifyCommit(context.Background(), remote, sha, false); err != nil {
 		t.Errorf("verifyCommit(%s) = %v", shorten(sha), err)
 	}
 	absent := strings.Repeat("0", 39) + "1"
-	if _, err := verifyCommit(context.Background(), remote, absent, false); err == nil {
+	if _, _, err := verifyCommit(context.Background(), remote, absent, false); err == nil {
 		t.Error("verifyCommit accepted a commit the remote does not have")
 	}
 }
@@ -195,9 +195,49 @@ func TestVerifyCommitReportsTheEnvoyDockerfile(t *testing.T) {
 		sha  string
 		want bool
 	}{{before, false}, {after, true}} {
-		got, err := verifyCommit(context.Background(), remote, tc.sha, false)
+		got, _, err := verifyCommit(context.Background(), remote, tc.sha, false)
 		if err != nil || got != tc.want {
 			t.Errorf("verifyCommit(%s) = %v, %v; want %v", shorten(tc.sha), got, err, tc.want)
+		}
+	}
+}
+
+func TestVerifyCommitDetectsMissingCSIDriverConfigCRD(t *testing.T) {
+	remote, run := testRemote(t)
+	noGenDir := run("rev-parse", "HEAD")
+
+	// Tree with generated CRD dir including CSIDriverConfig (v1.0.x).
+	crdPath := filepath.Join(remote, CSIDriverConfigCRD)
+	if err := os.MkdirAll(filepath.Dir(crdPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(remote, GeneratedCRDsDir, "crds.go"), []byte("package generated\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(crdPath, []byte("kind: CustomResourceDefinition\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run("add", GeneratedCRDsDir)
+	run("commit", "--quiet", "-m", "v1.0 crds")
+	withCRD := run("rev-parse", "HEAD")
+
+	// Tree with generated CRD dir after CSIDriverConfig removal (v1.1+).
+	run("rm", "--quiet", CSIDriverConfigCRD)
+	run("commit", "--quiet", "-m", "v1.1 remove csidriverconfig")
+	withoutCRD := run("rev-parse", "HEAD")
+
+	for _, tc := range []struct {
+		name string
+		sha  string
+		want bool
+	}{
+		{"no generated dir", noGenDir, false},
+		{"v1.0 with CSIDriverConfig", withCRD, false},
+		{"v1.1 without CSIDriverConfig", withoutCRD, true},
+	} {
+		_, got, err := verifyCommit(context.Background(), remote, tc.sha, false)
+		if err != nil || got != tc.want {
+			t.Errorf("%s: verifyCommit(%s) noCSIDriverConfig = %v, %v; want %v", tc.name, shorten(tc.sha), got, err, tc.want)
 		}
 	}
 }
@@ -244,7 +284,7 @@ func TestVerifyCommitFindsTheImageFlags(t *testing.T) {
 		{"setting.go without it", map[string]string{setting: "package config\n"}, false},
 	} {
 		sha := commit(tc.files)
-		_, err := verifyCommit(context.Background(), remote, sha, true)
+		_, _, err := verifyCommit(context.Background(), remote, sha, true)
 		if tc.ok && err != nil {
 			t.Errorf("%s: verifyCommit = %v, want nil", tc.name, err)
 		}

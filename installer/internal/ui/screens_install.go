@@ -37,10 +37,11 @@ import (
 // ─── Provision GCP resources ───────────────────────────────────────────────
 
 type provisionScreen struct {
-	deps           *Deps
-	comp           *execComp
-	checkingDocker bool
-	dockerError    string
+	deps             *Deps
+	comp             *execComp
+	checkingDocker   bool
+	dockerError      string
+	bootstrapStarted bool
 }
 
 type provisionDockerMsg struct {
@@ -55,8 +56,18 @@ func newProvisionScreen(deps *Deps) *provisionScreen {
 	}
 }
 
+func (s *provisionScreen) setArtifactRepositoryLabel(label string) {
+	for i := range s.comp.items {
+		if s.comp.items[i].Label == steps.ArtifactRepositoryCreateLabel || s.comp.items[i].Label == steps.ArtifactRepositoryExistingLabel {
+			s.comp.items[i].Label = label
+		}
+	}
+}
+
 func (s *provisionScreen) Init() tea.Cmd {
 	s.dockerError = ""
+	s.bootstrapStarted = false
+	s.setArtifactRepositoryLabel(steps.ArtifactRepositoryCreateLabel)
 	st := s.deps.Setup
 	if s.deps.DryRun || !st.CreatesArtifactRepository() || !s.deps.Builder.BuildsWithDocker(st) {
 		return s.comp.start()
@@ -75,6 +86,12 @@ func (s *provisionScreen) Init() tea.Cmd {
 }
 func (s *provisionScreen) CapturesText() bool { return false }
 func (s *provisionScreen) logComp() *execComp { return s.comp }
+func (s *provisionScreen) Stop() {
+	if s.comp.running() && s.bootstrapStarted {
+		s.deps.Setup.MarkArtifactRepositoryInterrupted()
+	}
+	s.comp.stop()
+}
 
 func (s *provisionScreen) Hints() []Hint {
 	switch {
@@ -106,6 +123,36 @@ func (s *provisionScreen) Update(msg tea.Msg) tea.Cmd {
 		}
 		return nil
 	}
+	if m, ok := msg.(execEvMsg); ok && m.owner == s.comp {
+		if m.ev.Done {
+			s.deps.Setup.FinalizeArtifactRepositoryAttempt()
+		} else {
+			if strings.Contains(m.ev.Line, "Step ") {
+				s.bootstrapStarted = true
+			}
+			switch {
+			case strings.Contains(m.ev.Line, snapshot.ArtifactRepositoryCreateAttemptLine):
+				s.deps.Setup.MarkArtifactRepositoryCreateAttempted()
+			case strings.Contains(m.ev.Line, snapshot.ArtifactRepositoryCreateAcceptedLine):
+				s.deps.Setup.MarkArtifactRepositoryCreateAccepted()
+				s.setArtifactRepositoryLabel(steps.ArtifactRepositoryCreateLabel)
+			case strings.Contains(m.ev.Line, snapshot.ArtifactRepositoryCreateFailedLine):
+				s.deps.Setup.MarkArtifactRepositoryCreateFailed()
+			case strings.Contains(m.ev.Line, snapshot.ArtifactRepositoryCreatedLine):
+				s.deps.Setup.MarkArtifactRepositoryCreated()
+				s.setArtifactRepositoryLabel(steps.ArtifactRepositoryCreateLabel)
+			case strings.Contains(m.ev.Line, snapshot.ArtifactRepositoryExistingLine):
+				// If an earlier attempt in this same run confirmed it created
+				// the current target repository, keep it recorded as created;
+				// if an earlier attempt or accepted LRO never completed, treat
+				// it as unconfirmed rather than pre-existing.
+				s.deps.Setup.MarkArtifactRepositoryExisting()
+				if s.deps.Setup.SawExistingArtifactRepository() {
+					s.setArtifactRepositoryLabel(steps.ArtifactRepositoryExistingLabel)
+				}
+			}
+		}
+	}
 	if cmd, handled := s.comp.update(msg); handled {
 		return cmd
 	}
@@ -120,6 +167,8 @@ func (s *provisionScreen) Update(msg tea.Msg) tea.Cmd {
 				return s.Init()
 			}
 			if s.comp.failed != nil {
+				s.bootstrapStarted = false
+				s.setArtifactRepositoryLabel(steps.ArtifactRepositoryCreateLabel)
 				return s.comp.restart()
 			}
 		case "b", "esc":
@@ -513,18 +562,66 @@ func (s *sandboxScreen) View(w int) string {
 // ─── Install Filestore CSI driver ──────────────────────────────────────────
 
 type filestoreScreen struct {
-	deps   *Deps
-	cursor int
-	comp   *execComp
+	deps            *Deps
+	cursor          int
+	comp            *execComp
+	nothingChanged  bool
+	pastPreCheck    bool
+	everChanged     bool
+	v11NeedsPreview bool
 }
 
 func newFilestoreScreen(deps *Deps) *filestoreScreen {
-	return &filestoreScreen{deps: deps}
+	scr := &filestoreScreen{
+		deps:            deps,
+		everChanged:     deps.Setup.FilestoreCSIDeployed || deps.Setup.FilestoreCSIFailed,
+		v11NeedsPreview: snapshot.TargetIsV11OrLater(deps.Builder, deps.Setup) && !snapshot.ExternalVolumesEnabled(),
+	}
+	if scr.v11NeedsPreview {
+		// Default to Skip when ExternalVolumes is not enabled in ATE_PREVIEW,
+		// so a standard GA install does not walk into a guaranteed pre-check stop.
+		scr.cursor = 1
+	}
+	return scr
 }
 
 func (s *filestoreScreen) Init() tea.Cmd      { return nil }
 func (s *filestoreScreen) CapturesText() bool { return false }
 func (s *filestoreScreen) logComp() *execComp { return s.comp }
+
+func (s *filestoreScreen) Stop() {
+	if s.comp != nil {
+		switch {
+		case s.comp.running():
+			if s.everChanged || s.pastPreCheck {
+				s.deps.Setup.FilestoreCSIFailed = true
+			}
+		case s.comp.failed != nil:
+			if s.everChanged || !s.nothingChanged {
+				s.deps.Setup.FilestoreCSIFailed = true
+			}
+		}
+		s.comp.stop()
+	}
+}
+
+func (s *filestoreScreen) Skip() tea.Cmd {
+	if s.comp != nil {
+		if s.comp.running() {
+			return nil
+		}
+		if s.comp.ok() {
+			s.everChanged = true
+			s.deps.Setup.FilestoreCSIDeployed, s.deps.Setup.FilestoreCSIFailed = true, false
+			return goNext
+		}
+		if s.comp.failed != nil {
+			s.deps.Setup.FilestoreCSIFailed = s.everChanged || !s.nothingChanged
+			return goNext
+		}
+	}
+	return goNext
+}
 
 func (s *filestoreScreen) Hints() []Hint {
 	if s.comp != nil {
@@ -541,6 +638,24 @@ func (s *filestoreScreen) Hints() []Hint {
 
 func (s *filestoreScreen) Update(msg tea.Msg) tea.Cmd {
 	if s.comp != nil {
+		if m, ok := msg.(execEvMsg); ok && m.owner == s.comp {
+			if !m.ev.Done {
+				if strings.Contains(m.ev.Line, snapshot.FilestoreNothingChangedLine) {
+					s.nothingChanged = true
+				}
+				if strings.Contains(m.ev.Line, "Disabling managed") ||
+					strings.Contains(m.ev.Line, snapshot.FilestoreAddonOffLine) ||
+					strings.Contains(m.ev.Line, "Configuring Service Account") ||
+					strings.Contains(m.ev.Line, "Applying Substrate Filestore CSI Driver Overlay") {
+					s.pastPreCheck = true
+				}
+			} else if m.ev.Err != nil && !s.nothingChanged {
+				// Sticky across retries: once any attempt failed past the
+				// pre-check, a later pre-check stop must not hide earlier
+				// side effects (disabled addon / IAM grants).
+				s.everChanged = true
+			}
+		}
 		if cmd, handled := s.comp.update(msg); handled {
 			return cmd
 		}
@@ -548,19 +663,21 @@ func (s *filestoreScreen) Update(msg tea.Msg) tea.Cmd {
 			switch key.String() {
 			case "enter":
 				if s.comp.ok() {
+					s.everChanged = true
 					s.deps.Setup.FilestoreCSIDeployed, s.deps.Setup.FilestoreCSIFailed = true, false
 					return goNext
 				}
 			case "r":
 				if s.comp.failed != nil {
+					s.nothingChanged = false
+					s.pastPreCheck = false
 					return s.comp.restart()
 				}
 			case "s":
 				if s.comp.failed != nil {
-					// Skipped from a failure, not instead of a run: the
-					// summaries say "failed", since the run may have
-					// changed things.
-					s.deps.Setup.FilestoreCSIFailed = true
+					// Only treat skipping as clean when neither this attempt
+					// nor any earlier attempt got past the pre-check.
+					s.deps.Setup.FilestoreCSIFailed = s.everChanged || !s.nothingChanged
 					return goNext
 				}
 			}
@@ -585,6 +702,8 @@ func (s *filestoreScreen) Update(msg tea.Msg) tea.Cmd {
 		if s.cursor == 1 {
 			return goNext
 		}
+		s.nothingChanged = false
+		s.pastPreCheck = false
 		s.deps.Setup.FilestoreCSIDeployed, s.deps.Setup.FilestoreCSIFailed = false, false
 		s.comp = newExecComp(s.deps.Runner, s.deps.Builder.DeployFilestoreCSI(s.deps.Setup), steps.FilestoreCSI(), s.deps.LogPath)
 		return s.comp.start()
@@ -597,17 +716,21 @@ func (s *filestoreScreen) View(w int) string {
 	b.WriteString(theme.Title.Render(state.FilestoreCSI.Title()) + "\n")
 	st := s.deps.Setup
 	skip := "[2] Skip — I'll configure storage drivers later"
+	b.WriteString(theme.Subtle.Width(max(w-2, 20)).Render("Optional: install GCP Filestore CSI Driver configured for Substrate.") + "\n")
 	if !st.ClusterIsNew && st.ClusterFilestoreAddon {
 		// The managed driver is on and may be serving workloads. Installing
 		// turns it off before Substrate's driver is up, so say that here;
 		// skipping leaves the managed driver as it is. Wrapped to the
 		// content width, or Bubble Tea's renderer cuts it at the edge.
-		b.WriteString(theme.Subtle.Width(max(w-2, 20)).Render("Optional: install GCP Filestore CSI Driver configured for Substrate.") + "\n")
-		b.WriteString(theme.Warning.Width(max(w-2, 20)).Render("GKE's managed Filestore CSI driver is on for this cluster. Installing turns it off first, so pods using Filestore volumes lose their driver until Substrate's is running.") + "\n\n")
+		b.WriteString(theme.Warning.Width(max(w-2, 20)).Render("GKE's managed Filestore CSI driver is on for this cluster. Installing turns it off first, so pods using Filestore volumes lose their driver until Substrate's is running.") + "\n")
 		skip = "[2] Skip — keep GKE's managed Filestore CSI driver"
 	} else {
-		b.WriteString(theme.Subtle.Render("Optional: install GCP Filestore CSI Driver configured for Substrate.\nNote: This will disable the managed Filestore CSI driver if enabled.") + "\n\n")
+		b.WriteString(theme.Subtle.Render("Note: This will disable the managed Filestore CSI driver if enabled.") + "\n")
 	}
+	if s.v11NeedsPreview {
+		b.WriteString(theme.Warning.Width(max(w-2, 20)).Render("Substrate v1.1+ requires the ExternalVolumes preview gate on ate-api-server (export ATE_PREVIEW=ExternalVolumes before starting the installer; preview gates opt out of rollback guarantees). Skip is selected by default; choose Install if this cluster already has ExternalVolumes enabled.") + "\n")
+	}
+	b.WriteString("\n")
 
 	if s.comp != nil {
 		b.WriteString(s.comp.view(w))

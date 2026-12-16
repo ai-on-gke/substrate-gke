@@ -33,7 +33,7 @@ GKE packaging for [Agent Substrate](https://github.com/agent-substrate/substrate
 | Tool | Notes |
 |---|---|
 | `gcloud` | Authenticated, with [application-default credentials](https://cloud.google.com/docs/authentication/provide-credentials-adc) |
-| Go | 1.27.3 or later: the pinned Substrate release's `go.mod` names that toolchain for `go run ./cmd/ate-setup` (the installer itself builds with 1.26.4). An older Go works only when `GOTOOLCHAIN=auto` can download the newer one. Checked automatically — run `make substrate-pin-check` if unsure |
+| Go | 1.27.5 or later (matches upstream `go.mod`'s `toolchain go1.27.5`, so it works offline or with `GOTOOLCHAIN=path`; the installer itself builds with 1.26.4). Go 1.27.0–1.27.4 also passes the doctor (checked against the `go 1.27.0` directive) and downloads `1.27.5` automatically under `GOTOOLCHAIN=auto` (or use `GOTOOLCHAIN=local` offline) — run `make substrate-pin-check` if unsure |
 | `git` | — |
 | `kubectl` | — |
 | `gke-gcloud-auth-plugin` | `gcloud components install gke-gcloud-auth-plugin`, or the `google-cloud-cli-gke-gcloud-auth-plugin` package when gcloud came from apt or dnf |
@@ -83,7 +83,7 @@ A terminal wizard walks the steps below, running the real command it shows and s
 | 5 | ⚙️ Provision GCP resources | `setup-gcp bootstrap` — APIs, the node service account, cluster (if new), per-cluster snapshot and micro-VM asset buckets, the snapshot transfer service account, IAM grants, monitoring dashboards, and an optional image repository. Idempotent |
 | 6 | 🔐 Allow ingress clients | `make run` asks for the SPIFFE IDs of the clients the ingress router admits, prefilled from an exported `ATE_INGRESS_ALLOWED_SPIFFE_IDS`; what you enter replaces it. `make run-demo` sets the demo's driver pods instead. See [Reaching actors through the ingress router](#reaching-actors-through-the-ingress-router) |
 | 7 | 🚀 Turn on Substrate | `ate-setup deploy ate-system` — installs CRDs, the API server, controller, atenet, and atelet, plus the bundled Kubernetes Secrets credential provider for egress credential injection. Export `ATE_CREDENTIAL_PROVIDER` before starting the installer to choose another, e.g. `{"enabled":false}` to turn injection off. The ingress router gets the client allowlist from step 6. Snapshots are stored under the root of the per-cluster snapshot bucket (`SNAPSHOT_LOCATION=gs://<bucket>/`) |
-| 8 | 💾 Install Filestore CSI *(optional)* | Deploys the GCP Filestore CSI Driver from upstream's Substrate overlay. Before changing anything it checks that the cluster serves the API version the overlay's CSIDriverConfig uses, and fails there otherwise, so a mismatch stops the step before it touches IAM. The overlay registers `ate.dev/v1`, which the pin serves ([kubernetes-sigs/gcp-filestore-csi-driver#1420](https://github.com/kubernetes-sigs/gcp-filestore-csi-driver/pull/1420)); before that it targeted `ate.dev/v1alpha1`, which Substrate stopped serving in v1.0.0-rc.1. If an existing cluster has GKE's managed Filestore driver on, installing turns it off first; skipping keeps it |
+| 8 | 💾 Install Filestore CSI *(optional)* | Deploys the GCP Filestore CSI Driver from the pinned upstream Substrate overlay ([`b6aaee9`](https://github.com/kubernetes-sigs/gcp-filestore-csi-driver/commit/b6aaee9200578d0cb97d73e5dd0ea13924a2dcc1), including [#1408](https://github.com/kubernetes-sigs/gcp-filestore-csi-driver/pull/1408) and [#1473](https://github.com/kubernetes-sigs/gcp-filestore-csi-driver/pull/1473)). Supports both Substrate v1.1+ (registers `CsiDriver` via `kubectl-ate`, built automatically from the Substrate checkout; requires exporting `ATE_PREVIEW=ExternalVolumes` before deploying the control plane, with `ExternalVolumeClass` configured afterward for a Filestore VolumePool) and Substrate v1.0.x (registers `CSIDriverConfig` at `ate.dev/v1`). Before changing anything it checks that the cluster serves a compatible CSI API (and, on v1.1+, that `ExternalVolumes` is enabled on `ate-api-server`), stopping cleanly before touching IAM or the managed addon otherwise. If an existing cluster has GKE's managed Filestore driver on, installing turns it off first; skipping keeps it |
 | 9 | 📈 Configure autoscaling *(optional)* | Node-pool autoscaling via `gcloud` |
 | 10 | 📦 Choose sandbox runtime *(optional)* | gVisor (installed with the control plane) or micro-VM — see [Sandbox runtimes](#sandbox-runtimes) |
 | 11 | 🎬 Deploy a demo workload *(`make run-demo` only)* | Upstream counter demo (`counter` on gVisor, or `counter-microvm` on micro-VM), plus live verification and next steps |
@@ -142,8 +142,8 @@ points at them. How it stages them depends on the Substrate tree:
 - **Up to v1.0.0-rc.1**: upstream's `hack/install-microvm-deps.sh --install` assembles
   the assets for amd64 and uploads them under `kata-assets/` in `<bucket>-assets`.
 - **From [agent-substrate/substrate#2092](https://github.com/agent-substrate/substrate/pull/2092)
-  on** (v1.0.0-rc.2 and later, v1.0.0 being the current pin, and upstream `main`
-  and `release-1.0`): `ate-setup deploy sandboxconfig` with
+  on** (v1.0.0-rc.2 and later, v1.1.0 being the current pin, and upstream `main`,
+  `release-1.0`, and `release-1.1`): `ate-setup deploy sandboxconfig` with
   `ATE_INSTALL_SANDBOX_CLASSES=gvisor,microvm` downloads the assets for both amd64 and
   arm64 and uploads them with `gcloud` to `<bucket>-assets` under
   `microvm-assets/<arch>/<sha256>`. It passes the control-plane step's settings and image
@@ -326,7 +326,7 @@ kubectl label namespace <namespace> ate.dev/api-access=true
 The label only opens the network path: `ate-api-server` still authenticates and authorizes
 every request. `kubectl ate` without `--endpoint` is not affected, from your machine or from
 a pod: it reaches the API through a port forward, which the NetworkPolicy does not see.
-Upstream's [authentication guide](https://github.com/agent-substrate/substrate/blob/v1.0.0/docs/guides/authentication.md)
+Upstream's [authentication guide](https://github.com/agent-substrate/substrate/blob/v1.1.0/docs/guides/authentication.md)
 covers how an in-cluster client authenticates and verifies the server's certificate.
 
 ## Where the images come from
@@ -336,7 +336,7 @@ The images step chooses between two ways of getting the Substrate control-plane 
 | | **Pre-built images** | **Build from source** |
 |---|---|---|
 | **You provide** | Registry and tag (required), and the commit the images were built from | A revision: branch, tag, or full commit SHA |
-| **Default value** | Registry `ghcr.io/agent-substrate/substrate` and tag `v1.0.0`, the pin's release; the commit defaults to the pin, upstream's [`v1.0.0`](https://github.com/agent-substrate/substrate/releases/tag/v1.0.0) tag | The pin, upstream's [`v1.0.0`](https://github.com/agent-substrate/substrate/releases/tag/v1.0.0) tag |
+| **Default value** | Registry `ghcr.io/agent-substrate/substrate` and tag `v1.1.0`, the pin's release; the commit defaults to the pin, upstream's [`v1.1.0`](https://github.com/agent-substrate/substrate/releases/tag/v1.1.0) tag | The pin, upstream's [`v1.1.0`](https://github.com/agent-substrate/substrate/releases/tag/v1.1.0) tag |
 | **Needs a registry of yours?** | No — pull-only | Yes — built with [ko](https://ko.build) and pushed there |
 | **Best for** | Images already published for the commit you install | No published images, or a branch or commit of your own |
 
@@ -434,6 +434,9 @@ ate-setup writes that record on every deploy, under `ATE_RECORD_DIR` or by defau
 
 The flow refuses an upgrade the runbook does not support, including a move between pre-built images and a build from source. If the API server doesn't report its build, you'll be prompted for the installed commit and version.
 
+> [!WARNING]
+> **Upgrading from v1.0.x with the Filestore CSI overlay:** Substrate v1.1 removed `CSIDriverConfig` in favor of `CsiDriver` + `ExternalVolumeClass` (behind `--preview=ExternalVolumes`). Delete actors mounting external volumes before upgrading. After upgrading with `ExternalVolumes` enabled on the control plane (`preview: ExternalVolumes` in `~/ate-upgrade/new.yaml` or `--preview=ExternalVolumes`), install v1.1+ `kubectl-ate` (`go -C ~/ate-upgrade/new install ./cmd/kubectl-ate`), re-run the updated Filestore overlay (`deploy.sh` at `b6aaee9`+) to register `CsiDriver` and create an `ExternalVolumeClass`, then recreate `ActorTemplate`s.
+
 ## Tearing down
 
 An install creates **billable resources**: the GKE cluster, the snapshot and micro-VM asset buckets, service accounts and IAM bindings (including the Filestore CSI driver's, if that step ran), monitoring dashboards, and any image repository provisioned for a source build.
@@ -460,7 +463,7 @@ This deletes the dashboards and the snapshot transfer, Filestore CSI and node se
 ./tools/cleanup-gcp --project <project> --cluster <cluster> --location <zone> --bucket <bucket> --keep-cluster
 ```
 
-Repositories are kept by default; the installer adds `--delete-repository` when it provisioned one, and `--repository` if the name is not `ate-images`. The region is derived from the cluster location. Replace `--delete-repository` with `--keep-repository` if the images are shared. With `make teardown`, use `DELETE_REPOSITORY=true` and, for a custom name, pass `ARTIFACT_REGISTRY_REPOSITORY=<name>` on the command line.
+Repositories are kept by default; the installer adds `--delete-repository` only when this install created the repository (not when it already existed), and `--repository` if the name is not `ate-images`. The region is derived from the cluster location. Replace `--delete-repository` with `--keep-repository` if the images are shared. With `make teardown`, use `DELETE_REPOSITORY=true` and, for a custom name, pass `ARTIFACT_REGISTRY_REPOSITORY=<name>` on the command line.
 
 To remove **only** the Substrate control plane and keep the cluster:
 

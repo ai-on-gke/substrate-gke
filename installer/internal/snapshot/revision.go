@@ -40,6 +40,10 @@ type Revision struct {
 	// which ate-setup builds with docker buildx rather than ko. Set by
 	// Resolve; a revision it did not verify reports false.
 	EnvoyDataplane bool
+	// NoCSIDriverConfig reports that the tree has generated CRDs without
+	// ate.dev_csidriverconfigs.yaml (Substrate v1.1+, which replaced
+	// CSIDriverConfig with CsiDriver). Set by Resolve.
+	NoCSIDriverConfig bool
 }
 
 const resolveTimeout = 60 * time.Second
@@ -72,11 +76,12 @@ func Resolve(ctx context.Context, repo, ref string, needImageFlags bool) (Revisi
 	if err != nil {
 		return Revision{}, err
 	}
-	envoy, err := verifyCommit(ctx, repo, rev.Commit, needImageFlags)
+	envoy, noCSIDriverConfig, err := verifyCommit(ctx, repo, rev.Commit, needImageFlags)
 	if err != nil {
 		return Revision{}, err
 	}
 	rev.EnvoyDataplane = envoy
+	rev.NoCSIDriverConfig = noCSIDriverConfig
 	return rev, nil
 }
 
@@ -203,6 +208,13 @@ const (
 // docker at all.
 const EnvoyDockerfile = "cmd/dataplane/envoy/Dockerfile"
 
+// GeneratedCRDsDir and CSIDriverConfigCRD identify the generated CRD layout in
+// upstream Substrate. v1.1 removed CSIDriverConfig in favor of CsiDriver.
+const (
+	GeneratedCRDsDir   = "manifests/ate-install/generated"
+	CSIDriverConfigCRD = GeneratedCRDsDir + "/ate.dev_csidriverconfigs.yaml"
+)
+
 // verifyCommit checks the remote will actually serve a SHA, since naming a
 // commit and being served it are different things: no ref points at an
 // arbitrary commit, so ls-remote cannot answer it, and the install's own
@@ -215,26 +227,32 @@ const EnvoyDockerfile = "cmd/dataplane/envoy/Dockerfile"
 // --filter=blob:none makes it cheap, and leaves a tree the flag check can read
 // a single blob out of on demand.
 //
-// It also reports whether the tree has EnvoyDockerfile. That asks only about
-// a path, which the trees a blobless fetch brings down already answer.
-func verifyCommit(ctx context.Context, repo, sha string, needImageFlags bool) (envoy bool, err error) {
+// It also reports whether the tree has EnvoyDockerfile and whether its
+// generated CRD directory no longer ships CSIDriverConfigCRD. Both ask only
+// about paths, which the trees a blobless fetch brings down already answer.
+func verifyCommit(ctx context.Context, repo, sha string, needImageFlags bool) (envoy, noCSIDriverConfig bool, err error) {
 	dir, err := os.MkdirTemp("", "substrate-gke-verify-")
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	defer os.RemoveAll(dir)
 	if _, err := git(ctx, "init", "--quiet", "--bare", dir); err != nil {
-		return false, err
+		return false, false, err
 	}
 	if _, err := git(ctx, "--git-dir", dir, "fetch", "--quiet", "--depth", "1", "--filter=blob:none", repo, sha); err != nil {
-		return false, fmt.Errorf("%s does not have commit %s: %w", repo, shorten(sha), err)
+		return false, false, fmt.Errorf("%s does not have commit %s: %w", repo, shorten(sha), err)
 	}
 	// ls-tree rather than `cat-file -e`, which would go back to the remote
 	// for the blob the filter left out just to say that it exists.
 	out, err := git(ctx, "--git-dir", dir, "ls-tree", "--name-only", "FETCH_HEAD", "--", EnvoyDockerfile)
 	envoy = err == nil && strings.TrimSpace(out) == EnvoyDockerfile
+	genOut, genErr := git(ctx, "--git-dir", dir, "ls-tree", "-d", "--name-only", "FETCH_HEAD", "--", GeneratedCRDsDir)
+	if genErr == nil && strings.TrimSpace(genOut) == GeneratedCRDsDir {
+		crdOut, crdErr := git(ctx, "--git-dir", dir, "ls-tree", "--name-only", "FETCH_HEAD", "--", CSIDriverConfigCRD)
+		noCSIDriverConfig = crdErr == nil && strings.TrimSpace(crdOut) != CSIDriverConfigCRD
+	}
 	if !needImageFlags {
-		return envoy, nil
+		return envoy, noCSIDriverConfig, nil
 	}
 	// A tree without imageFlagsDir is left alone: that is upstream
 	// restructuring, and refusing the install over it would be a guess. So is
@@ -242,16 +260,16 @@ func verifyCommit(ctx context.Context, repo, sha string, needImageFlags bool) (e
 	// the blobs the filter left out in one batch.
 	out, err = git(ctx, "--git-dir", dir, "ls-tree", "-d", "--name-only", "FETCH_HEAD", "--", imageFlagsDir)
 	if err != nil || strings.TrimSpace(out) != imageFlagsDir {
-		return envoy, nil
+		return envoy, noCSIDriverConfig, nil
 	}
 	_, err = git(ctx, "--git-dir", dir, "grep", "-q", "-e", imageFlagsName, "FETCH_HEAD", "--", imageFlagsDir+"/*.go")
 	var ee *exec.ExitError
 	if errors.As(err, &ee) && ee.ExitCode() == 1 {
-		return false, fmt.Errorf(
+		return false, false, fmt.Errorf(
 			"substrate %s predates ate-setup's --%s, so it cannot install pre-built images; name a newer commit, or build from source instead",
 			shorten(sha), imageFlagsName)
 	}
-	return envoy, nil
+	return envoy, noCSIDriverConfig, nil
 }
 
 func git(ctx context.Context, args ...string) (string, error) {
