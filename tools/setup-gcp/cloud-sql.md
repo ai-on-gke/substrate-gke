@@ -27,10 +27,12 @@ authentication**](https://docs.cloud.google.com/sql/docs/postgres/iam-authentica
 ## 1. Provision
 
 The cluster must have Workload Identity enabled (clusters created by
-`setup-gcp create cluster` do), and the VPC needs [private services
+`setup-gcp create cluster` do). To use Private Service Connect, go to
+[Private Service Connect](#private-service-connect) now. Otherwise, the VPC
+needs [private services
 access](https://cloud.google.com/sql/docs/postgres/configure-private-services-access)
 (one-time per VPC; the tool prints the two `gcloud` commands if it is
-missing). Then:
+missing). Run from the root of this repository:
 
 ```sh
 export PROJECT_ID=<project>
@@ -67,6 +69,78 @@ Backups, point-in-time recovery, and the shape of an existing instance are
 never reconciled — the settings above apply at creation. Change them later
 with `gcloud sql instances patch`.
 
+### Private Service Connect
+
+To reach the instance through a
+[Private Service Connect](https://cloud.google.com/sql/docs/postgres/about-private-service-connect)
+endpoint instead of private services access, create the instance with
+`gcloud` in the cluster's project and region. With Private Service Connect,
+the proxy connects to the instance's DNS name, so the cluster's network needs
+an endpoint for the instance and a DNS record for that name.
+
+Run the blocks below in the same shell, from the root of this repository:
+
+```sh
+export PROJECT_ID=<project>
+export CLOUDSDK_CORE_PROJECT="${PROJECT_ID}"
+gcloud services enable sqladmin.googleapis.com dns.googleapis.com
+```
+
+Google recommends having Cloud SQL create the endpoint and DNS record
+automatically. To use that path, also enable
+`servicenetworking.googleapis.com` and `networkconnectivity.googleapis.com`,
+then add
+`--psc-auto-connections=network=projects/${PROJECT_ID}/global/networks/<network>`
+and `--enable-psc-auto-dns` to the `gcloud sql instances create` command
+below. If the network has no Cloud SQL service connection policy in
+`<cluster region>` yet, create the Cloud SQL service agent if missing
+(`gcloud beta services identity create --service=sqladmin.googleapis.com`),
+grant it `roles/networkconnectivity.consumerNetworkAdmin` and
+`roles/compute.networkViewer`, and add `--enable-psc-auto-connection-policy`;
+see [Create a service connection policy automatically](https://cloud.google.com/sql/docs/postgres/configure-private-service-connect#create-service-connection-policy-automatically).
+
+Create the instance:
+
+```sh
+gcloud sql instances create <instance> --region=<cluster region> \
+  --database-version=POSTGRES_18 --edition=enterprise --tier=db-custom-2-8192 \
+  --database-flags=cloudsql.iam_authentication=on \
+  --enable-point-in-time-recovery --deletion-protection \
+  --enable-private-service-connect --allowed-psc-projects="${PROJECT_ID}" --no-assign-ip
+```
+
+If you did not use automatic endpoint and DNS creation, create the endpoint
+and a regional private DNS zone for that network:
+
+```sh
+ATTACHMENT=$(gcloud sql instances describe <instance> --format='value(pscServiceAttachmentLink)')
+gcloud compute addresses create <endpoint> --region=<cluster region> --subnet=<cluster subnet>
+gcloud compute forwarding-rules create <endpoint> --region=<cluster region> --network=<network> \
+  --address=<endpoint> --target-service-attachment="${ATTACHMENT}"
+ENDPOINT_IP=$(gcloud compute addresses describe <endpoint> --region=<cluster region> --format='value(address)')
+DNS_NAME=$(gcloud sql instances describe <instance> --format='value(dnsName)')
+gcloud dns managed-zones create <zone> --dns-name=<cluster region>.sql.goog. \
+  --description="Cloud SQL Private Service Connect" \
+  --visibility=private --networks=<network>
+gcloud dns record-sets create "${DNS_NAME}" --zone=<zone> --type=A --ttl=300 \
+  --rrdatas="${ENDPOINT_IP}"
+```
+
+The zone serves every instance in the region on that network, so a later
+instance needs only its own endpoint and record.
+
+Then run `setup-gcp create cloudsql`. It skips an instance that already exists
+with `cloudsql.iam_authentication=on` and creates everything else in the table
+above:
+
+```sh
+go -C tools/setup-gcp run . create cloudsql --instance=<instance> --region=<cluster region>
+```
+
+In section 3, also export `ATE_API_POSTGRES_CLOUDSQL_IP_TYPE=psc` on every
+deploy that sets `ATE_API_POSTGRES_CLOUDSQL_INSTANCE`. Without it, the proxy
+dials the private address, which a PSC-only instance does not have.
+
 ## 2. One-time roles and schema privileges
 
 [IAM database users](https://docs.cloud.google.com/sql/docs/postgres/add-manage-iam-users)
@@ -77,16 +151,24 @@ IAM user membership, create the `substrate` schema, and configure the
 owner's default privileges before deploying. The IAM database username is the GSA email **without**
 `.gserviceaccount.com`.
 
-Getting that `postgres` session on a private-IP-only instance takes two
+Getting that `postgres` session on an instance with no public IP takes two
 steps: give `postgres` a temporary password (fresh instances have none), and
 run `psql` from inside the cluster, which is the only place with a network
 path to the instance. Replace `<project>`, `<instance>`, and `<temp-pw>` below:
 
 ```sh
 gcloud sql users set-password postgres --instance=<instance> --password='<temp-pw>'
-IP=$(gcloud sql instances describe <instance> --format="value(ipAddresses[0].ipAddress)")
+HOST=$(gcloud sql instances describe <instance> --format="value(ipAddresses[0].ipAddress)")
+# Private Service Connect: the instance has no public or private-services-access IP.
+# With your own DNS record (the manual steps above), use the instance's DNS name:
+# HOST=$(gcloud sql instances describe <instance> --format="value(dnsName)"); HOST=${HOST%.}
+# With DNS automation, use the .sql-psc.goog name Cloud SQL created
+# (https://cloud.google.com/sql/docs/postgres/configure-dns#find-dns-names):
+# HOST=$(gcloud sql instances describe <instance> --flatten="dnsNames[]" \
+#   --format="csv[no-heading](dnsNames.dnsScope,dnsNames.recordManager,dnsNames.name)" \
+#   | grep "^INSTANCE,CLOUD_SQL_AUTOMATION," | cut -d, -f3); HOST=${HOST%.}
 kubectl run psql-grant --rm -i --restart=Never --image=postgres:18-alpine -- \
-  psql "postgresql://postgres:<temp-pw>@${IP}:5432/atepg?sslmode=require" \
+  psql "postgresql://postgres:<temp-pw>@${HOST}:5432/atepg?sslmode=require" \
   -v ON_ERROR_STOP=1 <<'SQL'
 BEGIN;
 CREATE ROLE substrate_owner NOLOGIN;
@@ -125,6 +207,7 @@ Run from the root of an agent-substrate/substrate checkout:
 ```sh
 export ATE_API_POSTGRES_CLOUDSQL_INSTANCE=<project>:<region>:<instance>
 export ATE_API_POSTGRES_CLOUDSQL_GSA=ate-api-server@<project>.iam.gserviceaccount.com
+# Private Service Connect: export ATE_API_POSTGRES_CLOUDSQL_IP_TYPE=psc
 go run ./cmd/ate-setup deploy ate-system --credential-provider='{"name":"k8s.io"}'
 # Existing installation: deploy apiserver instead of deploy ate-system
 ```
@@ -150,10 +233,10 @@ What this does differently from a plain install:
 Optional environment variables:
 
 - `ATE_API_POSTGRES_CLOUDSQL_IP_TYPE` — `private` (default), `public`, `psc`.
-  Selects which of the instance's addresses the proxy dials, for connecting
-  to instances provisioned outside this tool: `setup-gcp create cloudsql`
-  itself only creates private-services-access (private IP) instances —
-  `public` and `psc` require an instance configured accordingly out-of-band.
+  Selects which of the instance's addresses the proxy dials. `setup-gcp
+  create cloudsql` itself only creates private-services-access (private IP)
+  instances. For `psc`, see [Private Service Connect](#private-service-connect);
+  `public` requires an instance configured accordingly out-of-band.
 - `ATE_API_POSTGRES_READ_WRITE_ROLE` and `ATE_API_POSTGRES_OWNER_ROLE` — required stable
   `NOLOGIN` roles (defaults: `substrate_readwrite` and `substrate_owner`).
   If you override them, create the custom roles and substitute their names in
@@ -166,7 +249,7 @@ Optional environment variables:
   (default: `max(4, NumCPU)`). It does not affect the owner and watch pools, which are
   capped at 2 and 3 connections.
 
-Changing the installed configuration rolls ate-api-server: the install script
+Changing the installed configuration rolls ate-api-server: `ate-setup`
 stamps a hash of the rendered configuration into the pod template
 (`ate.dev/env-hash`).
 
@@ -193,6 +276,8 @@ Common failure modes:
 | ateapi: `permission denied for schema substrate` | The one-time schema grants (section 2) were not run |
 | ateapi: `permission denied for table` | The owner role's default privileges (section 2) were not configured before migrations |
 | proxy: instance connection errors mentioning IAM | `cloudsql.iam_authentication` flag is off on the instance |
+| proxy: `instance does not have IP of type "PRIVATE"` | PSC-only instance deployed without `ATE_API_POSTGRES_CLOUDSQL_IP_TYPE=psc` |
+| proxy: DNS lookup failure on `.sql.goog` or `.sql-psc.goog` | Missing or misconfigured private DNS zone or record for the PSC endpoint in the cluster's VPC |
 
 ## 5. Scaling the database
 
@@ -203,4 +288,4 @@ proxy sidecar resources, and Managed Connection Pooling — see
 [docs/dev/cloud-sql-scaling-guide.md](https://github.com/agent-substrate/substrate/blob/main/docs/dev/cloud-sql-scaling-guide.md).
 
 For explicit connection strings or a non-Cloud-SQL PostgreSQL database, see
-the [general PostgreSQL configuration guide](https://github.com/agent-substrate/substrate/blob/main/docs/postgres.md).
+the [general PostgreSQL configuration guide](https://github.com/agent-substrate/substrate/blob/main/docs/guides/postgres.md).
