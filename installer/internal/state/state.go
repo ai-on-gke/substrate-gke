@@ -265,6 +265,12 @@ type Setup struct {
 	// IngressClients step sets it.
 	IngressAllowedSPIFFEIDs []string
 
+	// NoAtenetRouter and NoAtenetEgress leave a built-in gateway out of the
+	// install, as ate-setup's --no-atenet-router and --no-atenet-egress do.
+	// They come from the caller's environment; see snapshot.GatewaySkips.
+	NoAtenetRouter bool
+	NoAtenetEgress bool
+
 	// Upgrade selects the upgrade track: the cluster is already installed,
 	// and the run prepares upstream's rolling upgrade instead of installing.
 	Upgrade bool

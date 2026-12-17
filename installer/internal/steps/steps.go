@@ -96,7 +96,10 @@ func Bootstrap(fetchLabel string, artifactRegistry, clusterIsNew, enableBetaAPIs
 // manifests (see gkeoverlay). A pre-built install has no build phase at all —
 // resolving a published tag to a digest prints nothing — so that row is left
 // out rather than left permanently unlit.
-func Deploy(prebuilt bool) []ChecklistItem {
+//
+// gateways is the atenet item of the last row's list with its separator, or
+// empty when the run installs none.
+func Deploy(prebuilt bool, gateways string) []ChecklistItem {
 	items := []ChecklistItem{
 		{"Add the GKE manifests (deploy/gke) if the tree lacks them", contains(gkeoverlay.LinePrefix)},
 		{"Apply namespace, CRDs, and RBAC", contains("deploy_crds")},
@@ -108,7 +111,7 @@ func Deploy(prebuilt bool) []ChecklistItem {
 		})
 	}
 	return append(items, ChecklistItem{
-		"Wait for components: postgres, api-server, controller, atenet, atelet", contains("Waiting for ATE system components"),
+		"Wait for components: postgres, api-server, controller, " + gateways + "atelet", contains("Waiting for ATE system components"),
 	})
 }
 

@@ -22,6 +22,7 @@
 package snapshot
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -341,8 +342,8 @@ func (b *Builder) inEphemeralTree(command string) string {
 // reads it once the control plane is gone (a later install fetches anew).
 func (b *Builder) TeardownCommand(st *state.Setup, root string) string {
 	kubeconfig := ShellQuote(KubeconfigPath(st.ProjectID, st.ClusterName, st.Zone))
-	env := fmt.Sprintf("KUBECONFIG=%s PROJECT_ID=%s CLUSTER_NAME=%s CLUSTER_LOCATION=%s KUBECTL_CONTEXT= NO_DEV_ENV=1",
-		kubeconfig, ShellQuote(st.ProjectID), ShellQuote(st.ClusterName), ShellQuote(st.Zone))
+	env := fmt.Sprintf("KUBECONFIG=%s PROJECT_ID=%s CLUSTER_NAME=%s CLUSTER_LOCATION=%s %s KUBECTL_CONTEXT= NO_DEV_ENV=1",
+		kubeconfig, ShellQuote(st.ProjectID), ShellQuote(st.ClusterName), ShellQuote(st.Zone), gatewaySkipsOff)
 	del := env + " go run ./cmd/ate-setup delete ate-system && rm -f " + kubeconfig
 	if root != "" {
 		return fmt.Sprintf("(cd %s && %s)", ShellQuote(root), del)
@@ -364,8 +365,8 @@ func (b *Builder) TeardownCommand(st *state.Setup, root string) string {
 // kubeconfig for the cluster, as TeardownCommand does: the install left it,
 // and an install that follows fetches a fresh one.
 func (b *Builder) DeleteAteSystem(projectID, cluster, location string) execx.Spec {
-	env := fmt.Sprintf("PROJECT_ID=%s CLUSTER_NAME=%s CLUSTER_LOCATION=%s KUBECTL_CONTEXT= NO_DEV_ENV=1",
-		ShellQuote(projectID), ShellQuote(cluster), ShellQuote(location))
+	env := fmt.Sprintf("PROJECT_ID=%s CLUSTER_NAME=%s CLUSTER_LOCATION=%s %s KUBECTL_CONTEXT= NO_DEV_ENV=1",
+		ShellQuote(projectID), ShellQuote(cluster), ShellQuote(location), gatewaySkipsOff)
 	lines := kubeconfigLines(projectID, cluster, location)
 	lines = append(lines,
 		env+" go run ./cmd/ate-setup delete ate-system",
@@ -635,15 +636,111 @@ func UnsupportedDataplane() string {
 // dataplaneEnv passes Dataplane to ate-setup, replacing any value the caller
 // exported. The doctor has already refused another value; this keeps a run
 // that skipped it on envoy too. It also pins the built-in ingress/egress
-// gateways on: ate-setup from v1.1 reads ATE_INSTALL_NO_ATENET_ROUTER and
+// gateways: ate-setup from v1.1 reads ATE_INSTALL_NO_ATENET_ROUTER and
 // ATE_INSTALL_NO_ATENET_EGRESS from the environment, and either being true
 // conflicts with the allowlist and credential provider the installer sets.
-func dataplaneEnv() []string {
+// It sends st's skips. A skipped gateway gets no allowlist or provider.
+func dataplaneEnv(st *state.Setup) []string {
 	return []string{
 		"ATE_ATENET_DATAPLANE=" + Dataplane,
-		"ATE_INSTALL_NO_ATENET_ROUTER=false",
-		"ATE_INSTALL_NO_ATENET_EGRESS=false",
+		fmt.Sprintf("%s=%t", NoAtenetRouterEnv, st.NoAtenetRouter),
+		fmt.Sprintf("%s=%t", NoAtenetEgressEnv, st.NoAtenetEgress),
 	}
+}
+
+// NoAtenetRouterEnv and NoAtenetEgressEnv are the variables of ate-setup's
+// --no-atenet-router and --no-atenet-egress, which leave a built-in gateway
+// out of the install. Trees before agent-substrate/substrate#4276 ignore
+// them, and trees from there up to #4347 refuse a true value.
+const (
+	NoAtenetRouterEnv = "ATE_INSTALL_NO_ATENET_ROUTER"
+	NoAtenetEgressEnv = "ATE_INSTALL_NO_ATENET_EGRESS"
+)
+
+// envBool reads name the way ate-setup reads a bool setting: true or 1 is
+// true, false, 0 or unset is false, and anything else is an error.
+func envBool(name string) (bool, error) {
+	switch v := os.Getenv(name); v {
+	case "true", "1":
+		return true, nil
+	case "false", "0", "":
+		return false, nil
+	default:
+		return false, fmt.Errorf("%s must be true or false, got %q", name, v)
+	}
+}
+
+// GatewaySkips reads the caller's NoAtenetRouterEnv and NoAtenetEgressEnv
+// into st. It refuses a router skip on a demo run: a demo run sets the
+// router's allowlist to DemoClientSPIFFEIDs. treeKnowsSkips covers a
+// Substrate tree that does not know a skip.
+// GatewaySkips also refuses an egress skip beside an exported provider:
+// ate-setup refuses that pair only in step 7, after step 5 has provisioned.
+func GatewaySkips(st *state.Setup) error {
+	router, err := envBool(NoAtenetRouterEnv)
+	if err != nil {
+		return err
+	}
+	egress, err := envBool(NoAtenetEgressEnv)
+	if err != nil {
+		return err
+	}
+	if st.DemoMode && router {
+		return fmt.Errorf(
+			"--demo needs atenet-router, which %s leaves out: a demo run sets the router's allowlist for the counter demos' pods; unset the variable, or run without --demo",
+			NoAtenetRouterEnv)
+	}
+	if egress && selectsCredentialProvider(os.Getenv("ATE_CREDENTIAL_PROVIDER")) {
+		return fmt.Errorf(
+			"ate-setup refuses the exported ATE_CREDENTIAL_PROVIDER beside %s: only atenet-egress calls a provider; unset ATE_CREDENTIAL_PROVIDER, or run with atenet-egress",
+			NoAtenetEgressEnv)
+	}
+	st.NoAtenetRouter, st.NoAtenetEgress = router, egress
+	return nil
+}
+
+// selectsCredentialProvider reports whether v, a value of
+// ATE_CREDENTIAL_PROVIDER, selects a provider for ate-setup. An unset value
+// and {"enabled":false} select none.
+func selectsCredentialProvider(v string) bool {
+	var p struct{ Enabled *bool }
+	return v != "" && (json.Unmarshal([]byte(v), &p) != nil || p.Enabled == nil || *p.Enabled)
+}
+
+// treeKnowsSkips is a shell check, for a command that runs in the Substrate
+// tree, that ate-setup's source names each gateway skip st sets. A tree that
+// does not name one ignores the variable and installs the gateway.
+func treeKnowsSkips(st *state.Setup) string {
+	var check strings.Builder
+	for _, s := range []struct {
+		name string
+		skip bool
+	}{{NoAtenetRouterEnv, st.NoAtenetRouter}, {NoAtenetEgressEnv, st.NoAtenetEgress}} {
+		if !s.skip {
+			continue
+		}
+		msg := "error: this Substrate tree predates ate-setup's " + s.name + ", so it would install the gateway the variable leaves out; use a newer Substrate revision, or start the installer again without the variable"
+		fmt.Fprintf(&check, "grep -rqs --include='*.go' -e %s cmd/ate-setup || { echo %s >&2; exit 1; }\n", s.name, ShellQuote(msg))
+	}
+	return check.String()
+}
+
+// gatewaySkipsOff is for the commands that delete the control plane. A delete
+// reads neither skip, but ate-setup checks the settings of every command, and
+// a skip the caller exports fails that check beside an exported allowlist.
+const gatewaySkipsOff = NoAtenetRouterEnv + "=false " + NoAtenetEgressEnv + "=false"
+
+// SkippedGatewayNotes says which built-in gateways st leaves out, one line
+// each, for the completion screen and the exit summary.
+func SkippedGatewayNotes(st *state.Setup) []string {
+	var notes []string
+	if st.NoAtenetRouter {
+		notes = append(notes, "atenet-router is not installed ("+NoAtenetRouterEnv+"), so this install has no ingress router.")
+	}
+	if st.NoAtenetEgress {
+		notes = append(notes, "atenet-egress and the bundled credential provider are not installed ("+NoAtenetEgressEnv+").")
+	}
+	return notes
 }
 
 // HasEnvoyDockerfile reports whether the Substrate tree at root builds the
@@ -1015,7 +1112,7 @@ func (b *Builder) Bootstrap(st *state.Setup) execx.Spec {
 	return execx.Spec{
 		Label:    "setup-gcp bootstrap",
 		Display:  run,
-		Argv:     b.inTree(run),
+		Argv:     b.inTree(treeKnowsSkips(st) + run),
 		Env:      env,
 		SimLines: append(lines, "Bootstrap completed successfully."),
 	}
@@ -1080,14 +1177,16 @@ func (b *Builder) DeployAteSystem(st *state.Setup) execx.Spec {
 			"Building go.ate.dev/substrate/cmd/atelet",
 		)
 	}
+	if !st.NoAtenetEgress {
+		sim = append(sim, "[step]: deploy_k8s_credential_provider")
+	}
 	return execx.Spec{
 		Label:   "ate-setup deploy ate-system",
 		Display: "go run ./cmd/ate-setup deploy ate-system" + display,
-		Argv: b.inTree(strings.Join(kubeconfigLines(st.ProjectID, st.ClusterName, st.Zone), "\n") + "\n" +
+		Argv: b.inTree(treeKnowsSkips(st) + strings.Join(kubeconfigLines(st.ProjectID, st.ClusterName, st.Zone), "\n") + "\n" +
 			b.withOverlay(cordonLines(st)+"go run ./cmd/ate-setup deploy ate-system"+argv+placementLines(st))),
 		Env: append(b.controlPlaneEnv(st), sandboxClassesEnv(state.SandboxGVisor)),
 		SimLines: append(sim,
-			"[step]: deploy_k8s_credential_provider",
 			"[step]: Waiting for ATE system components to be ready...",
 			`deployment "ate-api-server" successfully rolled out`,
 			`daemon set "atelet" successfully rolled out`,
@@ -1099,7 +1198,7 @@ func (b *Builder) DeployAteSystem(st *state.Setup) execx.Spec {
 // replaces ate-setup's install record, which the upgrade flow reads, so a
 // partial deploy must pass the same settings as the full one.
 func (b *Builder) controlPlaneEnv(st *state.Setup) []string {
-	return slices.Concat(b.env(st), credentialProviderEnv(), ingressAllowlistEnv(st), dataplaneEnv())
+	return slices.Concat(b.env(st), credentialProviderEnv(st), ingressAllowlistEnv(st), dataplaneEnv(st))
 }
 
 // sandboxClassesEnv selects the default SandboxConfigs ate-setup deploys.
@@ -1131,9 +1230,14 @@ func CredentialProvider() string {
 
 // credentialProviderEnv passes defaultCredentialProvider, unless the caller
 // already exports ATE_CREDENTIAL_PROVIDER.
-func credentialProviderEnv() []string {
+// Without atenet-egress it selects no provider.
+func credentialProviderEnv(st *state.Setup) []string {
 	if os.Getenv("ATE_CREDENTIAL_PROVIDER") != "" {
 		return nil
+	}
+	if st.NoAtenetEgress {
+		// ate-setup refuses a provider without atenet-egress, its only caller.
+		return []string{`ATE_CREDENTIAL_PROVIDER={"enabled":false}`}
 	}
 	return []string{"ATE_CREDENTIAL_PROVIDER=" + defaultCredentialProvider}
 }
@@ -1925,7 +2029,7 @@ func (b *Builder) EnableAutoscaling(st *state.Setup) execx.Spec {
 func (b *Builder) Verify(st *state.Setup) execx.Spec {
 	lines := append([]string{"set -euo pipefail"}, kubeconfigLines(st.ProjectID, st.ClusterName, st.Zone)...)
 	lines = append(lines, "kubectl get pods -n ate-system")
-	return execx.Spec{
+	spec := execx.Spec{
 		Label:   "verify ate-system",
 		Display: "kubectl get pods -n ate-system",
 		Argv:    []string{"bash", "-c", strings.Join(lines, "\n")},
@@ -1938,4 +2042,8 @@ func (b *Builder) Verify(st *state.Setup) execx.Spec {
 			"postgres-0                        1/1     Running   0          3m",
 		},
 	}
+	if st.NoAtenetRouter {
+		spec.SimLines = slices.DeleteFunc(spec.SimLines, func(line string) bool { return strings.HasPrefix(line, "atenet-router") })
+	}
+	return spec
 }
