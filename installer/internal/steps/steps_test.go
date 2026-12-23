@@ -74,7 +74,7 @@ func TestBootstrapChecklistTracksACachedCheckout(t *testing.T) {
 }
 
 func TestDeployChecklistTracksAteSetupOutput(t *testing.T) {
-	items := Deploy(false)
+	items := Deploy(false, "atenet, ")
 	if got := feed(items, []string{gkeoverlay.NotNeededLine}); got != 0 {
 		t.Fatalf("active = %d, want 0 (GKE overlay check)", got)
 	}
@@ -97,7 +97,7 @@ func TestDeployChecklistTracksAteSetupOutput(t *testing.T) {
 // From v0.6.0 the module is go.ate.dev/substrate, and ko names what it builds
 // by that path; the build row has to light for both.
 func TestDeployChecklistTracksAVanityImportBuild(t *testing.T) {
-	items := Deploy(false)
+	items := Deploy(false, "atenet, ")
 	lines := []string{
 		"[step]: deploy_crds",
 		"[step]: ensure_apiserver_prerequisites",
@@ -109,7 +109,7 @@ func TestDeployChecklistTracksAVanityImportBuild(t *testing.T) {
 }
 
 func TestProgressNeverMovesBackward(t *testing.T) {
-	items := Deploy(false)
+	items := Deploy(false, "atenet, ")
 	// A late ko "Building" line must not rewind past the wait phase.
 	if got := Progress(items, 4, "Building github.com/agent-substrate/substrate/cmd/atenet-dns"); got != 4 {
 		t.Fatalf("active = %d, want 4", got)

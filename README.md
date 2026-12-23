@@ -16,6 +16,7 @@ GKE packaging for [Agent Substrate](https://github.com/agent-substrate/substrate
 - [What the installer does](#what-the-installer-does)
 - [Sandbox runtimes](#sandbox-runtimes)
 - [Reaching actors through the ingress router](#reaching-actors-through-the-ingress-router)
+- [Installing without a built-in gateway](#installing-without-a-built-in-gateway)
 - [Calling the Substrate API from inside the cluster](#calling-the-substrate-api-from-inside-the-cluster)
 - [Where the images come from](#where-the-images-come-from)
 - [How Substrate itself is obtained](#how-substrate-itself-is-obtained)
@@ -81,8 +82,8 @@ A terminal wizard walks the steps below, running the real command it shows and s
 | 3 | 🏗️ Choose your GCP project | Validated live with `gcloud projects describe`, then checked for billing and the GKE API (`container.googleapis.com`), which the cluster step needs. A disabled GKE API can be enabled right there with `[e]`. When Docker is needed, checks the image registry here too: one you named, or the default regional one guessed from the zone, whose failures are advisory because provision checks the final host again once the cluster is known |
 | 4 | 🔗 Connect your cluster | Lists your GKE clusters with install-state badges, or creates a new one (1.37 on the Rapid channel by default; advanced setup can pick another version and channel, and turn off the separate system node pools). New clusters get only a DNS-based control plane endpoint and require `container.clusters.connect` in IAM in addition to Kubernetes RBAC. Clusters already running Substrate are protected by a reinstall guard |
 | 5 | ⚙️ Provision GCP resources | `setup-gcp bootstrap` — APIs, the node service account, cluster (if new), per-cluster snapshot and micro-VM asset buckets, the snapshot transfer service account, IAM grants, monitoring dashboards, and an optional image repository. Idempotent |
-| 6 | 🔐 Allow ingress clients | `make run` asks for the SPIFFE IDs of the clients the ingress router admits, prefilled from an exported `ATE_INGRESS_ALLOWED_SPIFFE_IDS`; what you enter replaces it. `make run-demo` sets the demo's driver pods instead. See [Reaching actors through the ingress router](#reaching-actors-through-the-ingress-router) |
-| 7 | 🚀 Turn on Substrate | `ate-setup deploy ate-system` — installs CRDs, the API server, controller, atenet, and atelet, plus the bundled Kubernetes Secrets credential provider for egress credential injection. Export `ATE_CREDENTIAL_PROVIDER` before starting the installer to choose another, e.g. `{"enabled":false}` to turn injection off. The ingress router gets the client allowlist from step 6. Snapshots are stored under the root of the per-cluster snapshot bucket (`SNAPSHOT_LOCATION=gs://<bucket>/`) |
+| 6 | 🔐 Allow ingress clients | `make run` asks for the SPIFFE IDs of the clients the ingress router admits, prefilled from an exported `ATE_INGRESS_ALLOWED_SPIFFE_IDS`; what you enter replaces it. `make run-demo` sets the demo's driver pods instead. See [Reaching actors through the ingress router](#reaching-actors-through-the-ingress-router). With `ATE_INSTALL_NO_ATENET_ROUTER` set, the step asks nothing |
+| 7 | 🚀 Turn on Substrate | `ate-setup deploy ate-system` — installs CRDs, the API server, controller, atenet, and atelet, plus the bundled Kubernetes Secrets credential provider for egress credential injection. Export `ATE_CREDENTIAL_PROVIDER` before starting the installer to choose another, e.g. `{"enabled":false}` to turn injection off. The ingress router gets the client allowlist from step 6. Snapshots are stored under the root of the per-cluster snapshot bucket (`SNAPSHOT_LOCATION=gs://<bucket>/`). To leave `atenet-router` or `atenet-egress` out, see [Installing without a built-in gateway](#installing-without-a-built-in-gateway) |
 | 8 | 💾 Install Filestore CSI *(optional)* | Deploys the GCP Filestore CSI Driver from the pinned upstream Substrate overlay ([`b6aaee9`](https://github.com/kubernetes-sigs/gcp-filestore-csi-driver/commit/b6aaee9200578d0cb97d73e5dd0ea13924a2dcc1), including [#1408](https://github.com/kubernetes-sigs/gcp-filestore-csi-driver/pull/1408) and [#1473](https://github.com/kubernetes-sigs/gcp-filestore-csi-driver/pull/1473)). Supports both Substrate v1.1+ (registers `CsiDriver` via `kubectl-ate`, built automatically from the Substrate checkout; requires exporting `ATE_PREVIEW=ExternalVolumes` before deploying the control plane, with `ExternalVolumeClass` configured afterward for a Filestore VolumePool) and Substrate v1.0.x (registers `CSIDriverConfig` at `ate.dev/v1`). Before changing anything it checks that the cluster serves a compatible CSI API (and, on v1.1+, that `ExternalVolumes` is enabled on `ate-api-server`), stopping cleanly before touching IAM or the managed addon otherwise. If an existing cluster has GKE's managed Filestore driver on, installing turns it off first; skipping keeps it |
 | 9 | 📈 Configure autoscaling *(optional)* | Node-pool autoscaling via `gcloud` |
 | 10 | 📦 Choose sandbox runtime *(optional)* | gVisor (installed with the control plane) or micro-VM — see [Sandbox runtimes](#sandbox-runtimes) |
@@ -306,6 +307,56 @@ The installer deploys the Envoy router only. `ate-setup` also offers agentgatewa
 through `ATE_ATENET_DATAPLANE`, but it has no support policy for GKE installs, so the
 setup check (step 1) fails if `ATE_ATENET_DATAPLANE` is set to anything other than
 `envoy`.
+
+## Installing without a built-in gateway
+
+From Substrate v1.1.0, `ate-setup` can leave `atenet-router` or `atenet-egress` out
+of an install, for a cluster that runs a gateway of its own in that place. Export the
+variable before you start the installer. The installer passes both variables to every
+control-plane deploy.
+
+| Variable | Leaves out | The installer then |
+|---|---|---|
+| `ATE_INSTALL_NO_ATENET_ROUTER=true` | `atenet-router` | Makes step 6 a note and sends `ATE_INGRESS_ALLOWED_SPIFFE_IDS` empty, because `ate-setup` refuses an allowlist without the router. An exported allowlist is not used |
+| `ATE_INSTALL_NO_ATENET_EGRESS=true` | `atenet-egress` and the bundled credential provider | Sends `ATE_CREDENTIAL_PROVIDER={"enabled":false}`, because `ate-setup` refuses a provider without `atenet-egress`, which is its only caller |
+
+`ate-setup` reads `true` or `1` as set, and `false`, `0` or an empty value as not set. The
+installer stops before the wizard on any other value, and on `make run-demo` with a router
+skip: a demo run sets the router's allowlist for the demo's pods.
+
+`ate-setup` refuses an exported setting that only `atenet-egress` uses beside an egress
+skip. For an `ATE_CREDENTIAL_PROVIDER` that selects a provider, the installer stops before
+the wizard. For the other settings, step 7 stops with the message of `ate-setup`.
+
+Steps 5 and 7 stop on a Substrate tree whose `ate-setup` does not name a skip that is set.
+That tree ignores the variable and installs the gateway. The check runs before step 5
+provisions anything. The pinned revision knows both skips.
+
+To change a skip on an installed cluster, run `ate-setup deploy ate-system` with the
+cluster's ate-setup record and the flag, not `deploy atenet`. The record outranks an
+exported variable, so the variable alone changes nothing. Give the setting that the skip
+conflicts with in the same command:
+
+```bash
+go run ./cmd/ate-setup deploy ate-system --config <record> --no-atenet-router --ingress-allowed-spiffe-ids=
+go run ./cmd/ate-setup deploy ate-system --config <record> --no-atenet-egress --credential-provider='{"enabled":false}'
+```
+
+To install a gateway again, pass `--no-atenet-router=false` with an allowlist, or
+`--no-atenet-egress=false` with a provider. `deploy atenet` does not change the gateway's
+role and the default egress gateway address that `ate-api-server` holds. The
+`deploy atenet` recipe in
+[Reaching actors through the ingress router](#reaching-actors-through-the-ingress-router)
+is for an install with both built-in gateways.
+
+Without `atenet-egress`, actors have no egress until a gateway of your own is in place.
+Upstream's [`ate-setup` commands](https://github.com/agent-substrate/substrate/blob/v1.1.0/cmd/ate-setup/commands.md)
+list the settings for one. From Substrate v1.1.0, each WorkerPool's NetworkPolicy
+lets workers reach only `atenet-egress` and DNS
+([agent-substrate/substrate#4364](https://github.com/agent-substrate/substrate/pull/4364)),
+so your gateway also needs a NetworkPolicy for the `ate.dev/worker-pool` pods.
+The same NetworkPolicy admits traffic to those pods only from `atenet-router` pods in
+`ate-system`, on TCP ports 443 and 8443, so a router of your own needs one too.
 
 ## Calling the Substrate API from inside the cluster
 

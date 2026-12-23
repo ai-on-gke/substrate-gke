@@ -76,6 +76,50 @@ func TestWizardRefusesToRunWithoutATerminal(t *testing.T) {
 	}
 }
 
+// A gateway skip the run cannot honour stops the installer with exit status
+// 1, before the doctor, the wizard and anything that is provisioned. One it
+// can honour goes on to the terminal check.
+func TestInstallerRefusesAGatewaySkipItCannotHonour(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name, args     string
+		router, egress string
+		wantExit       int
+		want           string
+	}{
+		{"a value ate-setup refuses", "--dry-run", "yes", "", 1, snapshot.NoAtenetRouterEnv + " must be true or false"},
+		{"a demo without the router", "--dry-run --demo", "true", "", 1, "--demo needs atenet-router"},
+		{"the doctor with a value ate-setup refuses", "--doctor", "yes", "", 1, snapshot.NoAtenetRouterEnv + " must be true or false"},
+		{"a skip the run can honour", "--dry-run", "1", "1", 2, "not a terminal"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := exec.Command(exe)
+			// An empty PATH: no row gets as far as a tool, and a doctor that
+			// did start would find none.
+			cmd.Env = append(os.Environ(), mainArgsEnv+"="+tc.args, "PATH="+t.TempDir(),
+				snapshot.NoAtenetRouterEnv+"="+tc.router, snapshot.NoAtenetEgressEnv+"="+tc.egress, "ATE_CREDENTIAL_PROVIDER=")
+			var stdout, stderr strings.Builder
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			err := cmd.Run()
+
+			var exit *exec.ExitError
+			if !errors.As(err, &exit) || exit.ExitCode() != tc.wantExit {
+				t.Fatalf("err %v, want exit status %d\nstderr:\n%s", err, tc.wantExit, stderr.String())
+			}
+			if !strings.Contains(stderr.String(), tc.want) {
+				t.Errorf("stderr lacks %q:\n%s", tc.want, stderr.String())
+			}
+			if stdout.Len() > 0 {
+				t.Errorf("the installer went on and printed:\n%s", stdout.String())
+			}
+		})
+	}
+}
+
 // The refusal names the stream that is wrong, so a user who piped only
 // stdout is not told to fix stdin.
 func TestNeedsTerminalNamesTheStream(t *testing.T) {
@@ -120,6 +164,46 @@ func TestSummaryDoesNotPointAtTheRemovedCache(t *testing.T) {
 	}
 	if !strings.Contains(out, snapshot.NewBuilder(root, true).TeardownCommand(st, "")) {
 		t.Errorf("summary does not offer a self-contained teardown:\n%s", out)
+	}
+}
+
+// The summary's router section is for an install that has the router. A
+// gateway the run left out is named under a heading of its own.
+func TestSummaryNamesTheSkippedGateways(t *testing.T) {
+	const (
+		routerSection = "Reaching actors through the ingress router"
+		skipSection   = "Gateways left out"
+		routerGone    = "atenet-router is not installed"
+		egressGone    = "atenet-egress and the bundled credential provider are not installed"
+	)
+	root := filepath.Join(t.TempDir(), "substrate-4a2cb262dd62")
+	for _, tc := range []struct {
+		name           string
+		router, egress bool
+		want, wantNot  []string
+	}{
+		{"both installed", false, false, []string{routerSection}, []string{skipSection, routerGone, egressGone}},
+		{"router skipped", true, false, []string{skipSection, routerGone}, []string{routerSection, egressGone}},
+		{"egress skipped", false, true, []string{routerSection, skipSection, egressGone}, []string{routerGone}},
+		{"both skipped", true, true, []string{skipSection, routerGone, egressGone}, []string{routerSection}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := state.NewSetup()
+			st.NoAtenetRouter, st.NoAtenetEgress = tc.router, tc.egress
+			out := captureStdout(t, func() {
+				printSummary(&ui.App{Completed: true}, &ui.Deps{Setup: st, Builder: snapshot.NewBuilder(root, true)}, true)
+			})
+			for _, want := range tc.want {
+				if !strings.Contains(out, want) {
+					t.Errorf("summary lacks %q:\n%s", want, out)
+				}
+			}
+			for _, not := range tc.wantNot {
+				if strings.Contains(out, not) {
+					t.Errorf("summary says %q:\n%s", not, out)
+				}
+			}
+		})
 	}
 }
 
