@@ -1219,7 +1219,7 @@ func (s *clusterScreen) bgProbes() tea.Cmd {
 			continue
 		}
 		s.bgPending[key] = true
-		spec := snapshot.CheckInstalled(s.deps.Setup.ProjectID, c.Name, c.Location)
+		spec := snapshot.CheckInstalled(s.deps.Setup.ProjectID, c.Name, c.Location, s.deps.Setup.ForceDNSEndpoint || c.UsesDNSEndpoint())
 		cmds = append(cmds, func() tea.Msg {
 			var lines []string
 			for ev := range s.deps.Runner.Start(context.Background(), spec) {
@@ -1408,7 +1408,7 @@ func (s *clusterScreen) probe(c gcp.Cluster) tea.Cmd {
 		return s.decide(c, res)
 	}
 	s.mode, s.parsed = "probing", false
-	s.comp = newExecComp(s.deps.Runner, snapshot.CheckInstalled(s.deps.Setup.ProjectID, c.Name, c.Location), nil, s.deps.LogPath)
+	s.comp = newExecComp(s.deps.Runner, snapshot.CheckInstalled(s.deps.Setup.ProjectID, c.Name, c.Location, s.deps.Setup.ForceDNSEndpoint || c.UsesDNSEndpoint()), nil, s.deps.LogPath)
 	return s.comp.start()
 }
 
@@ -1632,7 +1632,7 @@ func (s *clusterScreen) Update(msg tea.Msg) tea.Cmd {
 				}
 				s.mode, s.parsed = "teardown", false
 				s.comp = newExecComp(s.deps.Runner,
-					s.deps.Builder.DeleteAteSystem(s.deps.Setup.ProjectID, c.Name, c.Location), nil, s.deps.LogPath)
+					s.deps.Builder.DeleteAteSystem(s.deps.Setup.ProjectID, c.Name, c.Location, s.deps.Setup.ForceDNSEndpoint || c.UsesDNSEndpoint()), nil, s.deps.LogPath)
 				return s.comp.start()
 			case "esc":
 				s.mode = "installed"

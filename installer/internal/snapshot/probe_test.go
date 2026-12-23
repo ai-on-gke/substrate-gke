@@ -169,17 +169,17 @@ func TestCheckInstalled(t *testing.T) {
 
 	// The dry run replays clean for ordinary names, and the guard's other
 	// two states for the fixture clusters named after them.
-	if p, err := ParseInstalled(CheckInstalled("acme", "substrate-test", "us-west1-c").SimLines); err != nil || p.Installed {
+	if p, err := ParseInstalled(CheckInstalled("acme", "substrate-test", "us-west1-c", false).SimLines); err != nil || p.Installed {
 		t.Fatalf("dry-run check installed = %+v, %v; want not installed", p, err)
 	}
-	if p, err := ParseInstalled(CheckInstalled("acme", "substrate-installed", "us-west1-c").SimLines); err != nil || !p.Installed || p.Partial() || p.Version == "" {
+	if p, err := ParseInstalled(CheckInstalled("acme", "substrate-installed", "us-west1-c", false).SimLines); err != nil || !p.Installed || p.Partial() || p.Version == "" {
 		t.Fatalf("dry-run check of the installed fixture = %+v, %v; want installed with a version", p, err)
 	}
-	if p, err := ParseInstalled(CheckInstalled("acme", "substrate-partial", "us-west1-c").SimLines); err != nil || !p.Partial() {
+	if p, err := ParseInstalled(CheckInstalled("acme", "substrate-partial", "us-west1-c", false).SimLines); err != nil || !p.Partial() {
 		t.Fatalf("dry-run check of the partial fixture = %+v, %v; want partial", p, err)
 	}
 
-	spec := CheckInstalled("acme", "substrate-test", "us-west1-c")
+	spec := CheckInstalled("acme", "substrate-test", "us-west1-c", false)
 	script := spec.Argv[len(spec.Argv)-1]
 	if err := exec.Command("bash", "-n", "-c", script).Run(); err != nil {
 		t.Errorf("CheckInstalled is not valid shell: %v", err)
@@ -212,7 +212,7 @@ func TestCheckInstalled(t *testing.T) {
 // other people's clusters. Browsing a list warrants reading, nothing more:
 // no exec into their pods, no logs, no port-forward, and nothing that writes.
 func TestCheckInstalledOnlyReads(t *testing.T) {
-	spec := CheckInstalled("acme", "substrate-test", "us-west1-c")
+	spec := CheckInstalled("acme", "substrate-test", "us-west1-c", false)
 	script := spec.Argv[len(spec.Argv)-1]
 	for _, verb := range []string{"exec", "logs", "port-forward", "attach", "cp ", "debug", "apply", "create", "delete", "patch", "edit", "replace", "scale", "rollout", "annotate", "label"} {
 		if strings.Contains(script, verb) {
@@ -268,7 +268,7 @@ func TestCheckInstalledFailsWhenKubectlFails(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(bin, "gcloud"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	spec := CheckInstalled("acme", "substrate-test", "us-west1-c")
+	spec := CheckInstalled("acme", "substrate-test", "us-west1-c", false)
 	cmd := exec.Command(spec.Argv[0], spec.Argv[1:]...)
 	cmd.Env = append(os.Environ(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	out, err := cmd.CombinedOutput()
@@ -277,5 +277,17 @@ func TestCheckInstalledFailsWhenKubectlFails(t *testing.T) {
 	}
 	if !strings.Contains(string(out), "Unauthorized") || strings.Contains(string(out), installedMarker) {
 		t.Errorf("CheckInstalled should show kubectl's error and no markers:\n%s", out)
+	}
+}
+
+func TestCheckInstalledDNSEndpoint(t *testing.T) {
+	withDNS := CheckInstalled("acme", "substrate-test", "us-west1-c", true)
+	script := withDNS.Argv[len(withDNS.Argv)-1]
+	if !strings.Contains(script, "gcloud container clusters get-credentials 'substrate-test' --location 'us-west1-c' --project 'acme' --dns-endpoint") {
+		t.Errorf("CheckInstalled with dnsEndpoint=true missing --dns-endpoint:\n%s", script)
+	}
+	withoutDNS := CheckInstalled("acme", "substrate-test", "us-west1-c", false)
+	if strings.Contains(withoutDNS.Argv[len(withoutDNS.Argv)-1], "--dns-endpoint") {
+		t.Errorf("CheckInstalled with dnsEndpoint=false unexpectedly includes --dns-endpoint")
 	}
 }

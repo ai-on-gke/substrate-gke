@@ -364,10 +364,10 @@ func (b *Builder) TeardownCommand(st *state.Setup, root string) string {
 // state the teardown just removed. Last, it removes the installer's
 // kubeconfig for the cluster, as TeardownCommand does: the install left it,
 // and an install that follows fetches a fresh one.
-func (b *Builder) DeleteAteSystem(projectID, cluster, location string) execx.Spec {
+func (b *Builder) DeleteAteSystem(projectID, cluster, location string, dnsEndpoint bool) execx.Spec {
 	env := fmt.Sprintf("PROJECT_ID=%s CLUSTER_NAME=%s CLUSTER_LOCATION=%s %s KUBECTL_CONTEXT= NO_DEV_ENV=1",
 		ShellQuote(projectID), ShellQuote(cluster), ShellQuote(location), gatewaySkipsOff)
-	lines := kubeconfigLines(projectID, cluster, location)
+	lines := kubeconfigLines(projectID, cluster, location, dnsEndpoint)
 	lines = append(lines,
 		env+" go run ./cmd/ate-setup delete ate-system",
 		"kubectl wait --for=delete namespace/ate-system --timeout=180s",
@@ -1183,7 +1183,7 @@ func (b *Builder) DeployAteSystem(st *state.Setup) execx.Spec {
 	return execx.Spec{
 		Label:   "ate-setup deploy ate-system",
 		Display: "go run ./cmd/ate-setup deploy ate-system" + display,
-		Argv: b.inTree(treeKnowsSkips(st) + strings.Join(kubeconfigLines(st.ProjectID, st.ClusterName, st.Zone), "\n") + "\n" +
+		Argv: b.inTree(treeKnowsSkips(st) + strings.Join(kubeconfigLines(st.ProjectID, st.ClusterName, st.Zone, st.UseDNSEndpoint()), "\n") + "\n" +
 			b.withOverlay(cordonLines(st)+"go run ./cmd/ate-setup deploy ate-system"+argv+placementLines(st))),
 		Env: append(b.controlPlaneEnv(st), sandboxClassesEnv(state.SandboxGVisor)),
 		SimLines: append(sim,
@@ -1396,7 +1396,7 @@ func (b *Builder) DeployDemo(st *state.Setup, name string) execx.Spec {
 				")",
 			}
 		}
-		lines := append(kubeconfigLines(st.ProjectID, st.ClusterName, st.Zone), restoreDemoTemplates...)
+		lines := append(kubeconfigLines(st.ProjectID, st.ClusterName, st.Zone, st.UseDNSEndpoint()), restoreDemoTemplates...)
 		// Display is fixed before the tree is inspected, so each branch says
 		// which one ran: that line is how the log tells them apart.
 		lines = append(lines,
@@ -1425,7 +1425,7 @@ func (b *Builder) DeployDemo(st *state.Setup, name string) execx.Spec {
 			),
 		}
 	}
-	lines := append(kubeconfigLines(st.ProjectID, st.ClusterName, st.Zone),
+	lines := append(kubeconfigLines(st.ProjectID, st.ClusterName, st.Zone, st.UseDNSEndpoint()),
 		"go run ./cmd/ate-setup deploy demo "+ShellQuote(name)+argv)
 	return execx.Spec{
 		Label:   "ate-setup deploy demo " + name,
@@ -1536,7 +1536,7 @@ const microVMATESetup = "go run ./cmd/ate-setup deploy sandboxconfig"
 // Commit itself is past agent-substrate/substrate#2092.
 func (b *Builder) InstallMicroVMDeps(st *state.Setup) execx.Spec {
 	display, argv := imageArgs(st)
-	lines := kubeconfigLines(st.ProjectID, st.ClusterName, st.Zone)
+	lines := kubeconfigLines(st.ProjectID, st.ClusterName, st.Zone, st.UseDNSEndpoint())
 	// Display is fixed before the tree is inspected, so each branch says
 	// which one ran: that line is how the log tells them apart.
 	lines = append(lines,
@@ -1891,7 +1891,7 @@ func (b *Builder) DeployFilestoreCSI(st *state.Setup) execx.Spec {
 		`cleanup_filestore() { rc=$?; [[ -n "${TMP_DIR}" ]] && rm -rf "${TMP_DIR}"; if [[ "${rc}" -ne 0 && "${changed}" == "false" && "${emitted_nothing_changed}" == "false" ]]; then echo "` + FilestoreNothingChangedLine + `" >&2; fi; }`,
 		`trap cleanup_filestore EXIT`,
 		`trap 'exit 130' INT TERM`,
-	}, append(kubeconfigLines(st.ProjectID, st.ClusterName, st.Zone),
+	}, append(kubeconfigLines(st.ProjectID, st.ClusterName, st.Zone, st.UseDNSEndpoint()),
 		`TMP_DIR=$(mktemp -d)`,
 		`mkdir -p "${TMP_DIR}/gcp-filestore-csi-driver"`,
 		`git -C "${TMP_DIR}/gcp-filestore-csi-driver" init -q`,
@@ -2027,7 +2027,7 @@ func (b *Builder) EnableAutoscaling(st *state.Setup) execx.Spec {
 // screen's log panel, which wraps lines at its width, and the wide form's
 // node names and IPs made every row wrap mid-field even at 110 columns.
 func (b *Builder) Verify(st *state.Setup) execx.Spec {
-	lines := append([]string{"set -euo pipefail"}, kubeconfigLines(st.ProjectID, st.ClusterName, st.Zone)...)
+	lines := append([]string{"set -euo pipefail"}, kubeconfigLines(st.ProjectID, st.ClusterName, st.Zone, st.UseDNSEndpoint())...)
 	lines = append(lines, "kubectl get pods -n ate-system")
 	spec := execx.Spec{
 		Label:   "verify ate-system",

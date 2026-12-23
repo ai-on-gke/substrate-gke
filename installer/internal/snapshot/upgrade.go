@@ -455,8 +455,7 @@ func (b *Builder) PrepareUpgrade(st *state.Setup, installedDir, nextDir string) 
 		`[ -n "$bucket" ] || { echo "$record names no snapshot bucket (storage.bucketName). Add the bucket the cluster was installed with, then retry." >&2; exit 1; }`,
 		`stage=$(mktemp -d "$up.XXXXXX")`,
 		`trap 'rm -rf "$stage"' EXIT`,
-		fmt.Sprintf(`KUBECONFIG="$stage/kubeconfig" gcloud container clusters get-credentials %s --location %s --project %s`,
-			ShellQuote(st.ClusterName), ShellQuote(st.Zone), ShellQuote(st.ProjectID)),
+		`KUBECONFIG="$stage/kubeconfig" ` + GetCredentialsCommand(st),
 		fmt.Sprintf(`echo "Installing kubectl-ate from substrate@%s"`, shorten(st.InstalledCommit)),
 		"go -C " + ShellQuote(installedDir) + " install ./cmd/kubectl-ate",
 		// Substrate v0.6.0 and later impersonate the snapshot transfer

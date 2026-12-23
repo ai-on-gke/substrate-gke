@@ -242,7 +242,7 @@ func TestTeardownRemovesTheInstallersKubeconfig(t *testing.T) {
 	b := NewBuilder("/tmp/substrate-pin", true)
 	path := ShellQuote(KubeconfigPath(st.ProjectID, st.ClusterName, st.Zone))
 
-	del := b.DeleteAteSystem(st.ProjectID, st.ClusterName, st.Zone)
+	del := b.DeleteAteSystem(st.ProjectID, st.ClusterName, st.Zone, false)
 	script := del.Argv[len(del.Argv)-1]
 	wait, rm := strings.Index(script, "kubectl wait --for=delete namespace/ate-system"), strings.LastIndex(script, `rm -f "$KUBECONFIG"`)
 	if wait < 0 || rm < wait {
@@ -267,7 +267,7 @@ func TestTeardownRemovesTheInstallersKubeconfig(t *testing.T) {
 func TestDeleteDoesNotInheritAGatewaySkip(t *testing.T) {
 	st := testSetup(t)
 	b := NewBuilder(fakeCheckout(t), false)
-	del := b.DeleteAteSystem(st.ProjectID, st.ClusterName, st.Zone)
+	del := b.DeleteAteSystem(st.ProjectID, st.ClusterName, st.Zone, false)
 	for name, cmd := range map[string]string{
 		"teardown":          b.TeardownCommand(st, ""),
 		"explicit teardown": b.TeardownCommand(st, "/tmp/substrate"),
@@ -280,7 +280,7 @@ func TestDeleteDoesNotInheritAGatewaySkip(t *testing.T) {
 }
 
 func TestDeleteAteSystemNamesTheCluster(t *testing.T) {
-	spec := NewBuilder("/tmp/substrate-pin", true).DeleteAteSystem("acme", "prod cluster", "us-west1-c")
+	spec := NewBuilder("/tmp/substrate-pin", true).DeleteAteSystem("acme", "prod cluster", "us-west1-c", false)
 	script := spec.Argv[len(spec.Argv)-1]
 	for _, want := range []string{
 		"PROJECT_ID=" + ShellQuote("acme"),
@@ -622,7 +622,7 @@ func TestSpecsBlankAnInheritedKubectlContext(t *testing.T) {
 		t.Errorf("child saw KUBECTL_CONTEXT=%s, want it blank", got)
 	}
 
-	del := b.DeleteAteSystem("acme", "substrate-test", "us-west1-c")
+	del := b.DeleteAteSystem("acme", "substrate-test", "us-west1-c", false)
 	for name, cmd := range map[string]string{
 		"teardown":          b.TeardownCommand(st, ""),
 		"explicit teardown": b.TeardownCommand(st, "/tmp/substrate"),
@@ -2702,7 +2702,7 @@ func TestFilestoreScriptChecksTheAPIBeforeChangingAnything(t *testing.T) {
 	// The one gcloud ahead of the check is the get-credentials that writes
 	// the installer's own kubeconfig; it touches nothing on the cluster.
 	st := testSetup(t)
-	before := strings.Replace(script[:strings.Index(script, "kubectl ate get csi-drivers")], getCredentials(st.ProjectID, st.ClusterName, st.Zone), "", 1)
+	before := strings.Replace(script[:strings.Index(script, "kubectl ate get csi-drivers")], getCredentials(st.ProjectID, st.ClusterName, st.Zone, false), "", 1)
 	if strings.Contains(before, "gcloud") {
 		t.Errorf("gcloud runs before the API check:\n%s", script)
 	}
@@ -3426,7 +3426,7 @@ func TestClusterStepsUseTheInstallersKubeconfig(t *testing.T) {
 		b.DeployDemo(micro, "counter"),
 		b.DeployFilestoreCSI(st),
 		b.Verify(st),
-		b.DeleteAteSystem(st.ProjectID, st.ClusterName, st.Zone),
+		b.DeleteAteSystem(st.ProjectID, st.ClusterName, st.Zone, false),
 	} {
 		script := spec.Argv[len(spec.Argv)-1]
 		at := strings.Index(script, export)
@@ -3463,5 +3463,10 @@ func TestClusterStepsUseTheInstallersKubeconfig(t *testing.T) {
 	}
 	if got, want := GetCredentialsCommand(st), "gcloud container clusters get-credentials 'substrate-test' --location 'us-west1-c' --project 'acme'"; got != want {
 		t.Errorf("GetCredentialsCommand = %q, want %q", got, want)
+	}
+	st.ClusterIsNew = false
+	st.ClusterDNSEndpoint = true
+	if got, want := GetCredentialsCommand(st), "gcloud container clusters get-credentials 'substrate-test' --location 'us-west1-c' --project 'acme' --dns-endpoint"; got != want {
+		t.Errorf("GetCredentialsCommand (dns endpoint) = %q, want %q", got, want)
 	}
 }

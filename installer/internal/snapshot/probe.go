@@ -94,21 +94,25 @@ const (
 // The install steps use kubeconfigLines instead: a probe only reads, so its
 // file can go when it exits, while a deploy's KUBECONFIG ends up in
 // ate-setup's record and has to outlive the step.
-func credentialLines(projectID, cluster, location string) []string {
+func credentialLines(projectID, cluster, location string, dnsEndpoint bool) []string {
 	return []string{
 		`kubeconfig_dir=$(mktemp -d)`,
 		`trap 'rm -rf "$kubeconfig_dir"' EXIT`,
 		`export KUBECONFIG="$kubeconfig_dir/config"`,
-		getCredentials(projectID, cluster, location),
+		getCredentials(projectID, cluster, location, dnsEndpoint),
 	}
 }
 
 // getCredentials is the gcloud command that writes the named cluster's
 // credentials into the kubeconfig $KUBECONFIG names, creating the file and
 // its directory if they are missing.
-func getCredentials(projectID, cluster, location string) string {
-	return fmt.Sprintf("gcloud container clusters get-credentials %s --location %s --project %s >/dev/null",
-		ShellQuote(cluster), ShellQuote(location), ShellQuote(projectID))
+func getCredentials(projectID, cluster, location string, dnsEndpoint bool) string {
+	flag := ""
+	if dnsEndpoint {
+		flag = " --dns-endpoint"
+	}
+	return fmt.Sprintf("gcloud container clusters get-credentials %s --location %s --project %s%s >/dev/null",
+		ShellQuote(cluster), ShellQuote(location), ShellQuote(projectID), flag)
 }
 
 // KubeconfigPath is the installer's own kubeconfig for the named cluster.
@@ -145,10 +149,10 @@ func kubeContext(projectID, cluster, location string) string {
 // the get-credentials it does itself refreshes this file rather than the
 // user's. The export reaches every child of the step, including the checks
 // cordonLines and placementLines run in shells of their own.
-func kubeconfigLines(projectID, cluster, location string) []string {
+func kubeconfigLines(projectID, cluster, location string, dnsEndpoint bool) []string {
 	return []string{
 		"export KUBECONFIG=" + ShellQuote(KubeconfigPath(projectID, cluster, location)),
-		getCredentials(projectID, cluster, location),
+		getCredentials(projectID, cluster, location, dnsEndpoint),
 	}
 }
 
@@ -163,8 +167,12 @@ func KubeconfigExport(st *state.Setup) string {
 // user's own kubeconfig instead, which also makes it their current context:
 // the exit summary offers it as the alternative to KubeconfigExport.
 func GetCredentialsCommand(st *state.Setup) string {
-	return fmt.Sprintf("gcloud container clusters get-credentials %s --location %s --project %s",
-		ShellQuote(st.ClusterName), ShellQuote(st.Zone), ShellQuote(st.ProjectID))
+	flag := ""
+	if st.UseDNSEndpoint() {
+		flag = " --dns-endpoint"
+	}
+	return fmt.Sprintf("gcloud container clusters get-credentials %s --location %s --project %s%s",
+		ShellQuote(st.ClusterName), ShellQuote(st.Zone), ShellQuote(st.ProjectID), flag)
 }
 
 // CheckInstalled returns the command that probes whether the named cluster
@@ -173,8 +181,8 @@ func GetCredentialsCommand(st *state.Setup) string {
 // server runs. It takes the cluster by name rather than from Setup so the
 // wizard can probe a selection before committing anything to its state.
 // Every command in it reads: see imageQuery for why.
-func CheckInstalled(projectID, cluster, location string) execx.Spec {
-	lines := append([]string{"set -euo pipefail"}, credentialLines(projectID, cluster, location)...)
+func CheckInstalled(projectID, cluster, location string, dnsEndpoint bool) execx.Spec {
+	lines := append([]string{"set -euo pipefail"}, credentialLines(projectID, cluster, location, dnsEndpoint)...)
 	// No fallback on the DaemonSet query: under set -e a kubectl failure
 	// stops the script and surfaces as a probe error, instead of misreading
 	// the cluster as a bare-namespace install.
@@ -363,8 +371,13 @@ func ProbeCluster(st *state.Setup, credentials bool) execx.Spec {
 	lines := []string{"set -euo pipefail"}
 	display := "kubectl -n ate-system get daemonset atelet"
 	if credentials {
-		lines = append(lines, credentialLines(st.ProjectID, st.ClusterName, st.Zone)...)
-		display = "gcloud container clusters get-credentials " + st.ClusterName + " && " + display
+		dns := st.UseDNSEndpoint()
+		lines = append(lines, credentialLines(st.ProjectID, st.ClusterName, st.Zone, dns)...)
+		flag := ""
+		if dns {
+			flag = " --dns-endpoint"
+		}
+		display = "gcloud container clusters get-credentials " + st.ClusterName + flag + " && " + display
 	}
 	// Assignments rather than substitutions inside echo: a kubectl that
 	// fails then stops the script with its own error, instead of printing

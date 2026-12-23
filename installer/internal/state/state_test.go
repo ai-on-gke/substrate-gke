@@ -306,3 +306,28 @@ func TestStepTitlesFitTheRail(t *testing.T) {
 		}
 	}
 }
+
+func TestUseDNSEndpoint(t *testing.T) {
+	s := NewSetup()
+	s.SelectCluster(gcp.Cluster{
+		Name:             "existing-dns",
+		Location:         "us-west1-c",
+		DNSEndpoint:      "gke-abc.us-west1.gke.goog",
+		DNSAllowExternal: true,
+	})
+	if !s.UseDNSEndpoint() {
+		t.Fatal("expected UseDNSEndpoint()=true for existing cluster with external DNS endpoint")
+	}
+
+	// Switching to a new cluster must clear ClusterDNSEndpoint.
+	s.NewCluster("fresh")
+	if s.ClusterDNSEndpoint || s.UseDNSEndpoint() {
+		t.Fatal("expected NewCluster to clear ClusterDNSEndpoint")
+	}
+
+	// ForceDNSEndpoint overrides for any cluster.
+	s.ForceDNSEndpoint = true
+	if !s.UseDNSEndpoint() {
+		t.Fatal("expected ForceDNSEndpoint to enable UseDNSEndpoint()")
+	}
+}

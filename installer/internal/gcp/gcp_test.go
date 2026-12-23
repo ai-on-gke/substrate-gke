@@ -427,3 +427,50 @@ func TestValidClusterName(t *testing.T) {
 		}
 	}
 }
+
+func TestParseClustersDNSEndpoint(t *testing.T) {
+	clusters, err := ParseClusters([]byte(`[
+		{
+			"name": "dns-external",
+			"location": "us-west1-c",
+			"status": "RUNNING",
+			"currentMasterVersion": "1.37.1-gke.100",
+			"controlPlaneEndpointsConfig": {
+				"dnsEndpointConfig": {
+					"endpoint": "gke-abc.us-west1.gke.goog",
+					"allowExternalTraffic": true
+				}
+			}
+		},
+		{
+			"name": "dns-internal-only",
+			"location": "us-west1-c",
+			"status": "RUNNING",
+			"currentMasterVersion": "1.37.1-gke.100",
+			"controlPlaneEndpointsConfig": {
+				"dnsEndpointConfig": {
+					"endpoint": "gke-def.us-west1.gke.goog",
+					"allowExternalTraffic": false
+				}
+			}
+		},
+		{
+			"name": "ip-only",
+			"location": "us-west1-c",
+			"status": "RUNNING",
+			"currentMasterVersion": "1.37.1-gke.100"
+		}
+	]`))
+	if err != nil {
+		t.Fatalf("ParseClusters: %v", err)
+	}
+	if !clusters[0].UsesDNSEndpoint() || clusters[0].DNSEndpoint != "gke-abc.us-west1.gke.goog" {
+		t.Errorf("dns-external: got %+v, want UsesDNSEndpoint()=true", clusters[0])
+	}
+	if clusters[1].UsesDNSEndpoint() || clusters[1].DNSEndpoint != "gke-def.us-west1.gke.goog" {
+		t.Errorf("dns-internal-only: got %+v, want UsesDNSEndpoint()=false", clusters[1])
+	}
+	if clusters[2].UsesDNSEndpoint() {
+		t.Errorf("ip-only: got %+v, want UsesDNSEndpoint()=false", clusters[2])
+	}
+}

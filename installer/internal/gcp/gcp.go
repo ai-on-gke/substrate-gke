@@ -130,10 +130,22 @@ type Cluster struct {
 	// Substrate's driver, so the installer warns before that happens to a
 	// cluster whose workloads may be using it.
 	FilestoreCSIAddon bool
+	// DNSEndpoint and DNSAllowExternal record the cluster's
+	// controlPlaneEndpointsConfig.dnsEndpointConfig from GKE. When both a DNS
+	// endpoint and external traffic are enabled, gcloud get-credentials needs
+	// --dns-endpoint to connect over it instead of the IP endpoint.
+	DNSEndpoint      string
+	DNSAllowExternal bool
 	// PoolVersions is each node pool's name and Kubernetes version, in
 	// gcloud's order. Empty when gcloud listed no pools (Autopilot) or for a
 	// fixture that did not bother.
 	PoolVersions []PoolVersion
+}
+
+// UsesDNSEndpoint reports whether connecting to this cluster should pass
+// --dns-endpoint to gcloud container clusters get-credentials.
+func (c Cluster) UsesDNSEndpoint() bool {
+	return c.DNSEndpoint != "" && c.DNSAllowExternal
 }
 
 // NetworkName and SubnetworkName are the last segments of the cluster's
@@ -548,6 +560,12 @@ func ParseClusters(data []byte) ([]Cluster, error) {
 				Enabled bool `json:"enabled"`
 			} `json:"gcpFilestoreCsiDriverConfig"`
 		} `json:"addonsConfig"`
+		ControlPlaneEndpointsConfig struct {
+			DnsEndpointConfig struct {
+				Endpoint             string `json:"endpoint"`
+				AllowExternalTraffic bool   `json:"allowExternalTraffic"`
+			} `json:"dnsEndpointConfig"`
+		} `json:"controlPlaneEndpointsConfig"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return nil, fmt.Errorf("parsing cluster list: %w", err)
@@ -568,6 +586,8 @@ func ParseClusters(data []byte) ([]Cluster, error) {
 			DataplaneV2:   r.NetworkConfig.DatapathProvider == "ADVANCED_DATAPATH",
 
 			FilestoreCSIAddon: r.AddonsConfig.GcpFilestoreCsiDriverConfig.Enabled,
+			DNSEndpoint:       r.ControlPlaneEndpointsConfig.DnsEndpointConfig.Endpoint,
+			DNSAllowExternal:  r.ControlPlaneEndpointsConfig.DnsEndpointConfig.AllowExternalTraffic,
 		})
 	}
 	return clusters, nil

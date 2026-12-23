@@ -319,6 +319,13 @@ type Setup struct {
 	// driver, so that step warns about it.
 	ClusterFilestoreAddon bool
 
+	// ClusterDNSEndpoint records that the existing cluster has an externally
+	// reachable DNS control-plane endpoint, so get-credentials passes
+	// --dns-endpoint. ForceDNSEndpoint is set by --dns-endpoint to force it
+	// for any existing cluster or upgrade target.
+	ClusterDNSEndpoint bool
+	ForceDNSEndpoint   bool
+
 	// EnableBetaAPIs records that the chosen existing cluster lacks the beta
 	// PodCertificate APIs, so provision is about to turn them on: a
 	// control-plane update of roughly ten minutes rather than the quick
@@ -679,6 +686,13 @@ func (s *Setup) Region() string {
 	return s.Zone
 }
 
+// UseDNSEndpoint reports whether gcloud container clusters get-credentials
+// should pass --dns-endpoint. Newly created clusters disable IP endpoints
+// altogether, so gcloud uses their DNS endpoint automatically.
+func (s *Setup) UseDNSEndpoint() bool {
+	return s != nil && (s.ForceDNSEndpoint || (!s.ClusterIsNew && s.ClusterDNSEndpoint))
+}
+
 // SelectCluster records an existing cluster as the run's target, and
 // NewCluster a cluster the run will create. Every Cluster* field is written
 // by both, here and only here: a field one of them forgot would carry an
@@ -694,6 +708,7 @@ func (s *Setup) SelectCluster(c gcp.Cluster) {
 	s.ClusterSubnetwork = c.SubnetworkName()
 	s.ClusterDataplaneV2 = c.DataplaneV2
 	s.ClusterFilestoreAddon = c.FilestoreCSIAddon
+	s.ClusterDNSEndpoint = c.UsesDNSEndpoint()
 	s.EnableBetaAPIs = c.MissingBetaAPIs()
 }
 
@@ -707,6 +722,7 @@ func (s *Setup) NewCluster(name string) {
 	s.ClusterSubnetwork = ""
 	s.ClusterDataplaneV2 = false
 	s.ClusterFilestoreAddon = false
+	s.ClusterDNSEndpoint = false
 	s.EnableBetaAPIs = false
 }
 

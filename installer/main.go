@@ -50,6 +50,7 @@ func main() {
 		addOverlay    = flag.String("add-gke-overlay", "", "add deploy/gke to the substrate tree in this directory if it lacks upstream's GKE manifests, and exit")
 		checkOverlay  = flag.String("check-gke-overlay", "", "report whether the substrate tree in this directory needs deploy/gke, without changing it, and exit")
 		demo          = flag.Bool("demo", false, "demo install: end with a counter demo, and allow its driver pods on the ingress router (make run-demo)")
+		dnsEndpoint   = flag.Bool("dns-endpoint", false, "pass --dns-endpoint to gcloud container clusters get-credentials for existing clusters")
 	)
 	flag.Parse()
 
@@ -195,6 +196,7 @@ func main() {
 	deps.Builder.SetupGCP = setupGCPDir
 	deps.Builder.GKEOverlay = overlayDir
 	deps.Builder.Self = exe
+	deps.Setup.ForceDNSEndpoint = *dnsEndpoint
 	if dir, err := snapshot.DefaultUpgradeDir(); err == nil {
 		deps.UpgradeDir = dir
 	} else {
